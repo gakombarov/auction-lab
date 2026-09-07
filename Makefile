@@ -1,0 +1,133 @@
+SHELL := /bin/bash
+.SHELLFLAGS := -o pipefail -c
+
+NAMESPACE ?= auction-lab
+K ?= 16000
+RMAX ?= 16
+
+PG_EXEC = kubectl exec -i -n $(NAMESPACE) postgres-0 -- psql -U postgres -v ON_ERROR_STOP=1
+
+AUCTION_PW  = $(shell kubectl get secret postgres-secret -n $(NAMESPACE) -o jsonpath='{.data.auction-user-password}' | base64 -d)
+OBSERVER_PW = $(shell kubectl get secret postgres-secret -n $(NAMESPACE) -o jsonpath='{.data.observer-password}' | base64 -d)
+
+# secretGenerator вешает hash-суффикс, поэтому имя ищется по префиксу.
+# Пароль лежит внутри userlist.txt: строка вида "pgb_stats" "statspassword".
+PGB_SECRET   = $(shell kubectl get secret -n $(NAMESPACE) -o name 2>/dev/null | grep -m1 pgbouncer-userlist | cut -d/ -f2)
+PGB_STATS_PW = $(shell kubectl get secret -n $(NAMESPACE) $(PGB_SECRET) -o go-template='{{index .data "userlist.txt"}}' 2>/dev/null | base64 -d | awk -F'"' '/^"pgb_stats"/ {print $$4}')
+
+BROKER = auction-cluster-dual-role-0
+KDIR   = deploy/manifests/kafka
+PBDIR  = deploy/manifests/pgbouncer
+
+.PHONY: check check-versions verify-pg-settings check-pgbouncer-config \
+        check-kafka-config check-kafka-metrics db-bootstrap db-seed db-reset db-reset-stats
+
+check: check-versions verify-pg-settings check-pgbouncer-config check-kafka-config check-kafka-metrics
+
+# --- И-17: versions.lock против кластера -----------------------------------
+# Сверка идёт с тем digest'ом, которым разрешается пулл: манифест пинит лист,
+# значит и kubelet вернёт лист. _DIGEST_AMD64 — справочная строка, не критерий.
+
+check-versions:
+	@source deploy/versions.lock; \
+	got=$$(kubectl get pod -n $(NAMESPACE) $(BROKER) \
+	       -o jsonpath='{.status.containerStatuses[0].imageID}' | sed 's|docker-pullable://||'); \
+	[ -n "$$got" ] || { echo "ОСТАНОВ: под $(BROKER) недоступен"; exit 1; }; \
+	[ "$$got" = "$$KAFKA_IMAGE_DIGEST_LIST" ] \
+	  || { echo "ОСТАНОВ: И-17, Kafka: кластер $$got ≠ lock $$KAFKA_IMAGE_DIGEST_LIST"; exit 1; }; \
+	op=$$(kubectl get pod -n $(NAMESPACE) -l strimzi.io/kind=cluster-operator \
+	      -o jsonpath='{.items[0].status.containerStatuses[0].imageID}' | sed 's|docker-pullable://||'); \
+	[ -n "$$op" ] || { echo "ОСТАНОВ: под strimzi-cluster-operator недоступен"; exit 1; }; \
+	[ "$$op" = "$$STRIMZI_OPERATOR_DIGEST_LIST" ] \
+	  || { echo "ОСТАНОВ: И-17, Strimzi: кластер $$op ≠ lock $$STRIMZI_OPERATOR_DIGEST_LIST"; exit 1; }; \
+	charts=$$(helm list -n $(NAMESPACE) -o json); \
+	for pair in "strimzi-kafka-operator:strimzi-kafka-operator-$$STRIMZI_CHART_VERSION" \
+	            "keda:keda-$$KEDA_CHART_VERSION" \
+	            "prometheus-stack:kube-prometheus-stack-$$PROMETHEUS_CHART_VERSION"; do \
+	  rel=$${pair%%:*}; want=$${pair#*:}; \
+	  got=$$(echo "$$charts" | jq -r --arg r "$$rel" '.[]|select(.name==$$r).chart'); \
+	  [ "$$got" = "$$want" ] \
+	    || { echo "ОСТАНОВ: И-17, чарт $$rel: кластер '$$got' ≠ lock '$$want'"; exit 1; }; \
+	done; \
+	echo "И-17: ok"
+
+# --- И-18: эффективная конфигурация ---------------------------------------
+# Всюду один порядок: сначала снять дамп, проверить что он вообще снялся,
+# и только потом сравнивать. Иначе отказ доступа читается как дрейф конфига.
+
+verify-pg-settings:
+	@out=$$($(PG_EXEC) -d auction -tAq -f - < deploy/pg-settings-expected.sql) \
+	  || { echo "ОСТАНОВ: не удалось опросить PostgreSQL"; exit 1; }; \
+	if [ -n "$$out" ]; then echo "ОСТАНОВ: И-18, GUC разошлись с postgresql.conf:"; echo "$$out"; exit 1; fi; \
+	echo "И-18 (PostgreSQL): ok"
+
+check-pgbouncer-config:
+	@kubectl exec -n $(NAMESPACE) deploy/pgbouncer -- env PGPASSWORD="statspassword" \
+	  psql -h /tmp -p 6432 -U pgb_stats -d pgbouncer -c "SHOW CONFIG;" > /tmp/pgb-actual.txt \
+	  || { echo "ОСТАНОВ: не удалось снять SHOW CONFIG с PgBouncer"; exit 1; }
+	@[ -s /tmp/pgb-actual.txt ] || { echo "ОСТАНОВ: дамп PgBouncer пуст"; exit 1; }
+	@diff -u $(PBDIR)/pgbouncer-config-expected.txt /tmp/pgb-actual.txt \
+	  || { echo "ОСТАНОВ: И-18, PgBouncer config drift!"; exit 1; }
+	@echo "И-18 (PgBouncer): ok"
+
+check-kafka-config:
+	@kubectl exec -n $(NAMESPACE) $(BROKER) -c kafka -- \
+	  bin/kafka-configs.sh --bootstrap-server localhost:9092 --entity-type brokers --entity-name 0 --describe --all \
+	  > /tmp/kafka-broker-actual.txt \
+	  || { echo "ОСТАНОВ: не удалось снять конфиг брокера"; exit 1; }
+	@[ -s /tmp/kafka-broker-actual.txt ] || { echo "ОСТАНОВ: дамп брокера пуст"; exit 1; }
+	@diff -u $(KDIR)/kafka-broker-config-expected.txt /tmp/kafka-broker-actual.txt \
+	  || { echo "ОСТАНОВ: И-18, Kafka broker config drift!"; exit 1; }
+	@kubectl exec -n $(NAMESPACE) $(BROKER) -c kafka -- \
+	  bin/kafka-configs.sh --bootstrap-server localhost:9092 --entity-type topics --entity-name bids --describe --all \
+	  > /tmp/kafka-topic-actual.txt \
+	  || { echo "ОСТАНОВ: не удалось снять конфиг топика"; exit 1; }
+	@[ -s /tmp/kafka-topic-actual.txt ] || { echo "ОСТАНОВ: дамп топика пуст"; exit 1; }
+	@diff -u $(KDIR)/kafka-topic-config-expected.txt /tmp/kafka-topic-actual.txt \
+	  || { echo "ОСТАНОВ: И-18, Kafka topic config drift!"; exit 1; }
+	@# TopicId вырезается сознательно: он меняется при пересоздании топика,
+	@# а пересоздание — событие Ф0, не дрейф конфигурации.
+	@kubectl exec -n $(NAMESPACE) $(BROKER) -c kafka -- \
+	  bin/kafka-topics.sh --bootstrap-server localhost:9092 --describe --topic bids \
+	  | sed -E 's/TopicId: [^ ]+//' > /tmp/kafka-describe-actual.txt \
+	  || { echo "ОСТАНОВ: не удалось снять описание топика"; exit 1; }
+	@[ -s /tmp/kafka-describe-actual.txt ] || { echo "ОСТАНОВ: описание топика пусто"; exit 1; }
+	@sed -E 's/TopicId: [^ ]+//' $(KDIR)/kafka-topic-describe-expected.txt > /tmp/kafka-describe-expected.txt
+	@diff -u /tmp/kafka-describe-expected.txt /tmp/kafka-describe-actual.txt \
+	  || { echo "ОСТАНОВ: И-18, Kafka topic topology drift!"; exit 1; }
+	@echo "И-18 (Kafka): ok"
+
+# --- И-18: метрики. Дамп конфига сюда не достаёт: три ключа
+# --- prometheus.metrics.reporter.* идут с sensitive=true и печатаются как null.
+
+check-kafka-metrics:
+	@kubectl exec -n $(NAMESPACE) $(BROKER) -c kafka -- \
+	  curl -sf localhost:9404/metrics > /tmp/kafka-metrics.txt \
+	  || { echo "ОСТАНОВ: эндпоинт метрик Kafka 9404 не отвечает"; exit 1; }
+	@bad=$$(grep -v '^#' /tmp/kafka-metrics.txt | cut -d'{' -f1 | cut -d' ' -f1 | sort -u \
+	  | grep -vE '^(jvm_|process_|kafka_server_replicamanager_|kafka_server_brokertopicmetrics_(bytes|messages)inpersec|kafka_network_requestmetrics_totaltimems_(count|sum)|kafka_log_log_log(start|end)offset|kafka_log_log_size)' || true); \
+	if [ -n "$$bad" ]; then echo "ОСТАНОВ: И-18, метрики вне allowList:"; echo "$$bad"; exit 1; fi
+	@n=$$(grep -vc '^#' /tmp/kafka-metrics.txt); \
+	if [ "$$n" -lt 100 ]; then echo "ОСТАНОВ: И-18, allowList отфильтровал почти всё: $$n рядов"; exit 1; fi; \
+	echo "И-18 (Kafka metrics): ok, $$n рядов"
+
+# --- БД -------------------------------------------------------------------
+
+db-bootstrap:
+	$(PG_EXEC) -d auction -v auction_pw="$(AUCTION_PW)" -v obs_pw="$(OBSERVER_PW)" -f - < db/000_roles.sql
+	$(PG_EXEC) -d auction -f - < db/001_extensions.sql
+	$(PG_EXEC) -d auction -f - < db/002_schema_auction.sql
+	$(PG_EXEC) -d auction -f - < db/003a_create_db.sql
+	$(PG_EXEC) -d lab -f - < db/003b_schema_lab.sql
+	$(PG_EXEC) -d lab -f - < db/003c_lab_keff_snapshots.sql
+	$(PG_EXEC) -d auction -f - < db/007_grants.sql
+
+db-seed:
+	sed -e 's/{{.K}}/$(K)/g' -e 's/{{.RMax}}/$(RMAX)/g' db/004_seed.sql.tmpl | $(PG_EXEC) -d auction
+	$(MAKE) db-reset-stats
+
+db-reset:
+	$(PG_EXEC) -d auction -f - < db/005_reset.sql
+
+db-reset-stats:
+	$(PG_EXEC) -d auction -f - < db/006_reset_stats.sql

@@ -1,0 +1,53 @@
+TRUNCATE TABLE lots, sellers, bidders, bids, lot_ranges RESTART IDENTITY;
+
+INSERT INTO sellers (id, name, created_at)
+SELECT
+    i,
+    'seller_' || i,
+    TIMESTAMPTZ '2026-01-01 00:00:00+00'
+FROM generate_series(1, 100) AS i;
+
+INSERT INTO bidders (id, name, balance, created_at)
+SELECT
+    i,
+    'bidder_' || i,
+    100000.00,
+    TIMESTAMPTZ '2026-01-01 00:00:00+00'
+FROM generate_series(1, 1000) AS i;
+
+INSERT INTO lots (
+    id,
+    category_id,
+    seller_id,
+    title,
+    initial_price,
+    current_bid,
+    bid_count,
+    version,
+    status,
+    ends_at,
+    updated_at
+)
+SELECT
+    i,
+    (1 + (i % 10)),
+    (1 + (i % 100)),
+    'Lot #' || i,
+    10.00,
+    10.00,
+    0,
+    0,
+    'ACTIVE',
+    TIMESTAMPTZ '2030-01-01 00:00:00+00',
+    TIMESTAMPTZ '2026-01-01 00:00:00+00'
+FROM generate_series(1, {{.K}}) AS i;
+
+INSERT INTO lot_ranges (worker_id, min_lot_id, max_lot_id)
+SELECT
+    w,
+    ((w - 1) * ({{.K}} / {{.RMax}}) + 1)::BIGINT,
+    (w * ({{.K}} / {{.RMax}}))::BIGINT
+FROM generate_series(1, {{.RMax}}) AS w;
+
+VACUUM ANALYZE lots;
+VACUUM ANALYZE bids;

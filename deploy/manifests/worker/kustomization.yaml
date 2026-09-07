@@ -1,0 +1,17 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+namespace: auction-lab
+
+resources:
+  - deployment.yaml
+  - service.yaml
+
+configMapGenerator:
+  - name: worker-arm-config
+    envs:
+      - arm.env
+
+images:
+  - name: worker
+    newTag: g7f3a91c

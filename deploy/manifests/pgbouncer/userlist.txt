@@ -1,0 +1,2 @@
+"auction_user" "auctionpassword"
+"pgb_stats" "statspassword"

@@ -1,0 +1,8 @@
+minikube=v1.38.1
+kubernetes=v1.35.4
+kicbase_image=docker.io/kicbase/stable:v0.0.50@sha256:eb4fec00e8ad70adf8e6436f195cc429825ffb85f95afcdb5d8d9deb576f3e93
+kicbase_id=sha256:eb4fec00e8ad70adf8e6436f195cc429825ffb85f95afcdb5d8d9deb576f3e93
+docker_nanocpus=16000000000
+docker_cpu_quota=0
+docker_cpu_period=0
+docker_memory_bytes=27917287424

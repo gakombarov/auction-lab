@@ -1,0 +1,20 @@
+apiVersion: monitoring.coreos.com/v1
+kind: PodMonitor
+metadata:
+  name: kafka-metrics
+  namespace: auction-lab
+  labels:
+    release: prometheus-stack
+spec:
+  selector:
+    matchLabels:
+      strimzi.io/cluster: auction-cluster
+      strimzi.io/name: auction-cluster-kafka
+  podMetricsEndpoints:
+    - port: tcp-prometheus
+      path: /metrics
+      interval: 10s
+      scrapeTimeout: 5s
+      relabelings:
+        - targetLabel: job
+          replacement: kafka

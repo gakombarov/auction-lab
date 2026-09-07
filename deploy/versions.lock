@@ -1,0 +1,54 @@
+# versions.lock — lock.sh, 2026-08-31
+# В манифесты идёт ТОЛЬКО *_IMAGE_DIGEST (И-17).
+# *_VERSION — для таблицы версий статьи. *_IMAGE_TAG — справочный.
+# Мультиарх-образы: *_DIGEST_LIST идёт в манифест (его найдёт читатель в release notes),
+# *_DIGEST_AMD64 — то, что реально тянет kubelet и что видно в .status.containerStatuses[].imageID.
+# Сверка файла с кластером — make check-versions. Без неё файл описывает репозитории, а не стенд.
+
+# --- Операторы и чарты (факт: helm list -n auction-lab, 2026-08-31) ---
+
+STRIMZI_CHART_NAME="strimzi/strimzi-kafka-operator"
+STRIMZI_CHART_VERSION="1.2.0"
+STRIMZI_APP_VERSION="1.2.0"
+STRIMZI_OPERATOR_IMAGE_TAG="quay.io/strimzi/operator:1.2.0"
+STRIMZI_OPERATOR_DIGEST_LIST="quay.io/strimzi/operator@sha256:77f8fa8121a67561c3418de985783d197f51b8931e9a47f793dc0437dc6bb21f"
+STRIMZI_OPERATOR_DIGEST_AMD64="quay.io/strimzi/operator@sha256:77f8fa8121a67561c3418de985783d197f51b8931e9a47f793dc0437dc6bb21f"
+
+KEDA_CHART_NAME="kedacore/keda"
+KEDA_CHART_VERSION="2.20.2"
+KEDA_APP_VERSION="2.20.2"
+
+PROMETHEUS_CHART_NAME="prometheus-community/kube-prometheus-stack"
+PROMETHEUS_CHART_VERSION="88.5.4"
+PROMETHEUS_APP_VERSION="v0.93.1"
+
+# --- Kafka (факт: docker manifest inspect + ls /opt/kafka/libs, 2026-08-31) ---
+
+KAFKA_VERSION="4.3.1"
+KAFKA_IMAGE_TAG="quay.io/strimzi/kafka:1.2.0-kafka-4.3.1"
+KAFKA_IMAGE_DIGEST_LIST="quay.io/strimzi/kafka@sha256:e90a1a74af4226f3ca4d1ebef3ab13bdb09754ae17ca4c1444f7fcbb0ca8ea9a"
+KAFKA_IMAGE_DIGEST_AMD64="quay.io/strimzi/kafka@sha256:1699c345852618c02ed58a168923871ad3a4d9012e4181ecaa138c9bc55a8b6d"
+
+# --- База (факт: ревью §4.2, §4.3) ---
+
+POSTGRES_IMAGE_TAG="postgres:16"   # тег плавающий, версия зафиксирована ниже
+POSTGRES_VERSION="16.15"
+POSTGRES_IMAGE_DIGEST="postgres@sha256:f1c3376c26f2609ab9f29f71f824103fe2fcd8ee0346485cb6122a4f93df6f94"
+
+PGBOUNCER_IMAGE_TAG="edoburu/pgbouncer:v1.25.2-p0"
+PGBOUNCER_VERSION="1.25.2"         # libevent 2.1.12-stable, OpenSSL 3.5.6 — ВЫВОД 2026-08-29
+PGBOUNCER_IMAGE_DIGEST="edoburu/pgbouncer@sha256:7d7a27d9e90985cab5cf42256f5c13a3120baa4b055b69df37beb272b89b2340"
+
+# --- Экспортёры (§4.9, ещё не развёрнуты) ---
+# Теги :latest версию не восстанавливают — digest фиксирует пулл, но не отвечает,
+# что именно попадёт в таблицу 3.1. Версии снять с работающих подов при закрытии §4.9.
+
+POSTGRES_EXPORTER_IMAGE_TAG="quay.io/prometheuscommunity/postgres-exporter:latest"
+POSTGRES_EXPORTER_VERSION="ЗАПОЛНИТЬ ПРИ §4.9"
+POSTGRES_EXPORTER_IMAGE_DIGEST="quay.io/prometheuscommunity/postgres-exporter@sha256:ac5ec343104fae0e2d84a27bb8d69b38430a11910c5382cad85d478d2bab713e"
+
+PGBOUNCER_EXPORTER_IMAGE_TAG="quay.io/prometheuscommunity/pgbouncer-exporter:latest"
+PGBOUNCER_EXPORTER_VERSION="ЗАПОЛНИТЬ ПРИ §4.9"
+PGBOUNCER_EXPORTER_IMAGE_DIGEST="quay.io/prometheuscommunity/pgbouncer-exporter@sha256:30f31b6c2efdad3647f8182cc7c1a3a19e42bae5d17387694989f969371c230d"
+
+distroless_static_digest: sha256:afa5c872c891853ca7fcf1f12c3edb23f7eeef36189728842dd51042ff57f7ab
