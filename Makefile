@@ -10,6 +10,10 @@ PG_EXEC = kubectl exec -i -n $(NAMESPACE) postgres-0 -- psql -U postgres -v ON_E
 AUCTION_PW  = $(shell kubectl get secret postgres-secret -n $(NAMESPACE) -o jsonpath='{.data.auction-user-password}' | base64 -d)
 OBSERVER_PW = $(shell kubectl get secret postgres-secret -n $(NAMESPACE) -o jsonpath='{.data.observer-password}' | base64 -d)
 
+# Секрет самого воркера — отдельный от postgres-secret (тот с bootstrap-ролями
+# выше), это тот, что реально смонтирован в Deployment/worker.
+WORKER_PW = $(shell kubectl get secret -n $(NAMESPACE) auction-db-secret -o jsonpath='{.data.auction_user_password}' | base64 -d)
+
 # secretGenerator вешает hash-суффикс, поэтому имя ищется по префиксу.
 # Пароль лежит внутри userlist.txt: строка вида "pgb_stats" "statspassword".
 PGB_SECRET   = $(shell kubectl get secret -n $(NAMESPACE) -o name 2>/dev/null | grep -m1 pgbouncer-userlist | cut -d/ -f2)
@@ -18,11 +22,21 @@ PGB_STATS_PW = $(shell kubectl get secret -n $(NAMESPACE) $(PGB_SECRET) -o go-te
 BROKER = auction-cluster-dual-role-0
 KDIR   = deploy/manifests/kafka
 PBDIR  = deploy/manifests/pgbouncer
+WDIR   = deploy/manifests/worker
+
+WORKER_LABEL = app.kubernetes.io/name=worker
+
+# --dirty= пустой: грязное дерево даёт тот же sha, что и чистое, и образ
+# становится неотличим от коммита, которым он не является.
+GIT_SHA       = $(shell git rev-parse --short=12 HEAD 2>/dev/null)
+BUILDER_IMAGE ?= golang:1.27.0-bookworm
 
 .PHONY: check check-versions verify-pg-settings check-pgbouncer-config \
-        check-kafka-config check-kafka-metrics db-bootstrap db-seed db-reset db-reset-stats
+        check-kafka-config check-kafka-metrics db-bootstrap db-seed db-reset db-reset-stats \
+        worker-image worker-test worker-pin-config check-worker-image check-worker-config check-worker
 
-check: check-versions verify-pg-settings check-pgbouncer-config check-kafka-config check-kafka-metrics
+check: check-versions verify-pg-settings check-pgbouncer-config check-kafka-config check-kafka-metrics \
+       check-worker-image check-worker-config
 
 # --- И-17: versions.lock против кластера -----------------------------------
 # Сверка идёт с тем digest'ом, которым разрешается пулл: манифест пинит лист,
@@ -131,3 +145,73 @@ db-reset:
 
 db-reset-stats:
 	$(PG_EXEC) -d auction -f - < db/006_reset_stats.sql
+
+# --- воркер (§4.6) ----------------------------------------------------------
+
+## Собрать образ воркера с тегом g<git-sha> и записать Id в deploy/versions.lock.
+## Для minikube образ должен лежать в его собственном демоне:
+##   eval $(minikube docker-env) && make worker-image
+worker-image:
+	@test -n "$(GIT_SHA)" || { echo "ОСТАНОВ: не git-репозиторий — sha брать неоткуда"; exit 1; }
+	@git diff --quiet && git diff --cached --quiet \
+	  || { echo "ОСТАНОВ: рабочее дерево грязное — образ получит sha коммита, которым не является"; exit 1; }
+	docker build -f services/worker/Dockerfile \
+	  --build-arg GIT_SHA=$(GIT_SHA) --build-arg BUILDER_IMAGE=$(BUILDER_IMAGE) \
+	  -t worker:g$(GIT_SHA) .
+	@sed -i.bak 's|^\( *newTag: \).*|\1g$(GIT_SHA)|' $(WDIR)/kustomization.yaml \
+	  && rm -f $(WDIR)/kustomization.yaml.bak
+	@id=$$(docker image inspect --format '{{.Id}}' worker:g$(GIT_SHA)); \
+	if grep -q '^WORKER_IMAGE_ID=' deploy/versions.lock 2>/dev/null; then \
+	  sed -i.bak "s|^WORKER_IMAGE_ID=.*|WORKER_IMAGE_ID=\"$$id\"|" deploy/versions.lock && rm -f deploy/versions.lock.bak; \
+	else \
+	  echo "WORKER_IMAGE_ID=\"$$id\"" >> deploy/versions.lock; \
+	fi; \
+	echo "OK: worker:g$(GIT_SHA) = $$id записан в deploy/versions.lock"
+
+## Интеграционный тест ядра транзакции. Требует отдельно поднятый порт-форвард:
+##   kubectl port-forward -n $(NAMESPACE) svc/postgres 5432:5432
+worker-test:
+	cd services/worker && \
+	  WORKER_TEST_DSN="postgres://auction_user:$(WORKER_PW)@127.0.0.1:5432/auction?sslmode=disable" go vet ./... && \
+	  WORKER_TEST_DSN="postgres://auction_user:$(WORKER_PW)@127.0.0.1:5432/auction?sslmode=disable" go test -count=1 -v ./...
+
+# --- И-17: образ воркера против versions.lock -------------------------------
+# Тот же принцип, что у check-versions: сверяем digest/Id, которым фактически
+# разрешился пулл у kubelet, а не то, что "должно было" собраться.
+
+check-worker-image:
+	@source deploy/versions.lock; \
+	[ -n "$$WORKER_IMAGE_ID" ] || { echo "ОСТАНОВ: WORKER_IMAGE_ID нет в deploy/versions.lock — сначала make worker-image"; exit 1; }; \
+	got=$$(kubectl get pod -n $(NAMESPACE) -l $(WORKER_LABEL) \
+	       -o jsonpath='{.items[0].status.containerStatuses[0].imageID}' 2>/dev/null); \
+	[ -n "$$got" ] || { echo "ОСТАНОВ: под воркера недоступен (replicas: 0?)"; exit 1; }; \
+	got=$${got#docker://}; \
+	[ "$$got" = "$$WORKER_IMAGE_ID" ] \
+	  || { echo "ОСТАНОВ: И-17, worker: под $$got ≠ lock $$WORKER_IMAGE_ID"; exit 1; }; \
+	echo "И-17 (worker): ok"
+
+# --- И-18: эффективная конфигурация воркера ---------------------------------
+# Тот же порядок, что у остальных check-*: снять дамп, проверить что он вообще
+# снялся, только потом сравнивать. `[INIT] cfg KEY=value (source)` — источник
+# в скобках это и есть механизм, которым это ловится: ключ из ConfigMap,
+# который код не читает, здесь просто не появится, а дефолт библиотеки
+# появится с source=default вместо ожидаемого env.
+
+check-worker-config:
+	@pod=$$(kubectl get pod -n $(NAMESPACE) -l $(WORKER_LABEL) -o jsonpath='{.items[0].metadata.name}' 2>/dev/null); \
+	[ -n "$$pod" ] || { echo "ОСТАНОВ: под воркера недоступен (replicas: 0?)"; exit 1; }; \
+	kubectl logs -n $(NAMESPACE) "$$pod" | sed -n 's/.*\[INIT\] cfg \(.*\)$$/\1/p' | sort -u > /tmp/worker-config-actual.txt; \
+	[ -s /tmp/worker-config-actual.txt ] || { echo "ОСТАНОВ: дамп конфигурации воркера пуст"; exit 1; }
+	@diff -u $(WDIR)/worker-config-expected.txt /tmp/worker-config-actual.txt \
+	  || { echo "ОСТАНОВ: И-18, worker config drift!"; exit 1; }
+	@echo "И-18 (worker): ok"
+
+## Запинить эффективную конфигурацию воркера — разово, на контрольном арме.
+worker-pin-config:
+	@pod=$$(kubectl get pod -n $(NAMESPACE) -l $(WORKER_LABEL) -o jsonpath='{.items[0].metadata.name}' 2>/dev/null); \
+	[ -n "$$pod" ] || { echo "ОСТАНОВ: под воркера недоступен"; exit 1; }; \
+	kubectl logs -n $(NAMESPACE) "$$pod" | sed -n 's/.*\[INIT\] cfg \(.*\)$$/\1/p' | sort -u > $(WDIR)/worker-config-expected.txt; \
+	echo "OK: запинено $$(wc -l < $(WDIR)/worker-config-expected.txt) строк в $(WDIR)/worker-config-expected.txt"
+
+## Оба чек-а воркера одной командой, без остального check.
+check-worker: check-worker-image check-worker-config

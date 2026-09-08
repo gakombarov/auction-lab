@@ -6,24 +6,29 @@ import (
 	"github.com/prometheus/client_golang/prometheus/promauto"
 )
 
-// Бакеты длительностей: экспоненциальная сетка с шагом 1,4×, от 1 мс до ~3,2 с.
+// latencyBuckets покрывает 1 мс … 34 с.
 //
-// Шаг определяет предельную относительную погрешность квантиля: 1 − 1/1,4 ≈ 29 %.
-// Сетка с шагами 2–5× даёт 50–80 % и делает histogram_quantile непригодным
-// для калибровки θ по хвостам. Средние (θ, b) считаются из _sum и от границ
-// не зависят вовсе — см. CHANGES.md, раздел «Как считать θ и b».
+// Прежние 25 бакетов упирались в 3,2 с. Точечные оценки берутся из _sum/_count
+// и от потолка не зависят, но Ф4 (перегрузка, метастабильный отказ) загоняет
+// T_resp за 3,2 с целиком в +Inf, и квантили в этой фазе становятся
+// бессмысленными — ровно там, где по ним и надо смотреть.
 func latencyBuckets() []float64 {
-	return prometheus.ExponentialBuckets(0.001, 1.4, 25)
+	return prometheus.ExponentialBuckets(0.001, 1.4, 32)
 }
 
 type WorkerMetrics struct {
-	ArmConfigInfo *prometheus.GaugeVec
+	ArmConfigInfo    *prometheus.GaugeVec
+	BuildInfo        *prometheus.GaugeVec
+	ArmMismatchTotal prometheus.Counter
 
 	BidsCommittedTotal prometheus.Counter
 	BidsFailedTotal    *prometheus.CounterVec
 	DeadlockTotal      prometheus.Counter
 	DuplicateTotal     prometheus.Counter
+	SeqMissingTotal    prometheus.Counter
+	MessagesConsumed   prometheus.Counter
 	RowCountMismatch   *prometheus.CounterVec
+	LockOrderViolation prometheus.Counter
 	KafkaErrorsTotal   prometheus.Counter
 
 	TResp prometheus.Histogram
@@ -31,7 +36,11 @@ type WorkerMetrics struct {
 	TWait prometheus.Histogram
 	BTrue prometheus.Histogram
 
-	RebalanceDuration prometheus.Histogram
+	QueueDepth prometheus.Gauge
+	QueueWait  prometheus.Histogram
+
+	RebalanceDuration  prometheus.Histogram
+	AssignedPartitions prometheus.Gauge
 
 	KeffSumN        prometheus.Counter
 	KeffSumNSq      prometheus.Counter
@@ -46,6 +55,15 @@ func NewWorkerMetrics() *WorkerMetrics {
 				Help: "Current experimental arm static configuration parameters",
 			},
 			[]string{"arm_id", "m", "k_eff", "theta", "c", "r_max", "commit_mode", "key_mode"},
+		),
+		// Идентификация бинаря в метриках, а не только в логе: env.json
+		// сверяется с рядом, а не с человеком, читающим kubectl logs.
+		BuildInfo: promauto.NewGaugeVec(
+			prometheus.GaugeOpts{
+				Name: "worker_build_info",
+				Help: "Build identity of the running binary (git sha, Go toolchain)",
+			},
+			[]string{"git_sha", "go_version"},
 		),
 
 		BidsCommittedTotal: promauto.NewCounter(prometheus.CounterOpts{
@@ -65,11 +83,18 @@ func NewWorkerMetrics() *WorkerMetrics {
 		}),
 		DuplicateTotal: promauto.NewCounter(prometheus.CounterOpts{
 			Name: "worker_duplicate_total",
-			Help: "Total duplicate payload sequence numbers dropped",
+			Help: "Total duplicate payload sequence numbers dropped (lower bound: window is per-pod)",
 		}),
-		// Ненулевое значение после Ф0 = баг генератора ключей, арм невалиден.
-		// stage=lock  — SELECT ... FOR UPDATE вернул не m строк
-		// stage=update — UPDATE затронул не m строк
+		// Молчаливое выключение дедупликатора неотличимо от его отсутствия:
+		// seq = 0 пропускает любое сообщение мимо фильтра.
+		SeqMissingTotal: promauto.NewCounter(prometheus.CounterOpts{
+			Name: "worker_seq_missing_total",
+			Help: "Messages arriving without payload.seq: dedup is disabled for them (arm invalid if non-zero)",
+		}),
+		MessagesConsumed: promauto.NewCounter(prometheus.CounterOpts{
+			Name: "worker_messages_consumed_total",
+			Help: "Messages taken off the Kafka claim channel (cross-check against gateway bids_produced_total)",
+		}),
 		RowCountMismatch: promauto.NewCounterVec(
 			prometheus.CounterOpts{
 				Name: "worker_row_count_mismatch_total",
@@ -77,6 +102,13 @@ func NewWorkerMetrics() *WorkerMetrics {
 			},
 			[]string{"stage"},
 		),
+		// Детектор недетерминированного порядка захвата: строки из
+		// FOR UPDATE пришли не по возрастанию id. Ненулевое значение
+		// означает, что дедлоки могут возникать механизмом вне модели.
+		LockOrderViolation: promauto.NewCounter(prometheus.CounterOpts{
+			Name: "worker_lock_order_violation_total",
+			Help: "Locking SELECT returned rows out of ascending id order (arm invalid if non-zero)",
+		}),
 		KafkaErrorsTotal: promauto.NewCounter(prometheus.CounterOpts{
 			Name: "worker_kafka_errors_total",
 			Help: "Total errors reported by the Kafka consumer group",
@@ -94,16 +126,25 @@ func NewWorkerMetrics() *WorkerMetrics {
 		}),
 		TWait: promauto.NewHistogram(prometheus.HistogramOpts{
 			Name:    "worker_t_wait_seconds",
-			Help:    "Row lock acquisition wait time inside SELECT FOR UPDATE (T_wait)",
+			Help:    "Duration of the SELECT ... FOR UPDATE statement (lock wait plus statement overhead; calibrate the overhead at N=1 in F1)",
 			Buckets: latencyBuckets(),
 		}),
-		// Распределение поштучных отношений. Для сверки с наблюдателем
-		// использовать НЕ это, а rate(t_wait_sum)/rate(t_resp_sum):
-		// наблюдатель оценивает E[T_wait]/E[T_resp], а не E[T_wait/T_resp].
 		BTrue: promauto.NewHistogram(prometheus.HistogramOpts{
 			Name:    "worker_b_true_ratio",
 			Help:    "Per-transaction lock wait ratio T_wait/T_resp (distribution only; use _sum ratios for the point estimate)",
 			Buckets: prometheus.LinearBuckets(0.0, 0.05, 21),
+		}),
+
+		// Доказательство, что узкое место — c горутин, а не скрытый буфер
+		// внутри sarama: при насыщении очередь обязана стоять полной.
+		QueueDepth: promauto.NewGauge(prometheus.GaugeOpts{
+			Name: "worker_queue_depth",
+			Help: "Tasks waiting in the bounded worker queue (full queue means backpressure is real)",
+		}),
+		QueueWait: promauto.NewHistogram(prometheus.HistogramOpts{
+			Name:    "worker_queue_wait_seconds",
+			Help:    "Time a task spent in the worker queue before execution (Go-side queueing, excluded from T_resp)",
+			Buckets: latencyBuckets(),
 		}),
 
 		RebalanceDuration: promauto.NewHistogram(prometheus.HistogramOpts{
@@ -111,10 +152,11 @@ func NewWorkerMetrics() *WorkerMetrics {
 			Help:    "Duration of Kafka consumer group rebalances (must be zero inside a measurement window)",
 			Buckets: []float64{0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 30.0},
 		}),
+		AssignedPartitions: promauto.NewGauge(prometheus.GaugeOpts{
+			Name: "worker_assigned_partitions",
+			Help: "Partitions currently claimed by this pod (retained across a cooperative rebalance)",
+		}),
 
-		// Sigma n_j и Sigma n_j^2 по частотам обновления строк.
-		// ВНИМАНИЕ: Sigma n_j^2 НЕ аддитивна между подами. Валидно только при R=1.
-		// Канонический источник K_eff при R>1 — lots.bid_count, см. analysis/keff_tracker.py.
 		KeffSumN: promauto.NewCounter(prometheus.CounterOpts{
 			Name: "worker_keff_sum_n_total",
 			Help: "Sum of committed lot row updates (Sigma n_j), additive across pods",
@@ -127,14 +169,13 @@ func NewWorkerMetrics() *WorkerMetrics {
 			Name: "worker_keff_distinct_keys",
 			Help: "Distinct lot ids touched by this pod (per-pod diagnostic only)",
 		}),
+		ArmMismatchTotal: promauto.NewCounter(prometheus.CounterOpts{
+			Name: "worker_arm_id_mismatch_total",
+			Help: "Total messages discarded due to arm_id mismatch with current worker environment (arm invalid if non-zero)",
+		}),
 	}
 }
 
-// PoolStatsCollector снимает pgxpool.Stat в момент скрейпа.
-//
-// Пул передаётся геттером, а не значением: HTTP-сервер поднимается до
-// инициализации пула, чтобы /ready отдавал осмысленный 503 во время прогрева,
-// а не connection refused.
 type PoolStatsCollector struct {
 	getPool func() *pgxpool.Pool
 

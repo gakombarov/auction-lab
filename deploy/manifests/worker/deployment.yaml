@@ -6,6 +6,9 @@ metadata:
   labels:
     app.kubernetes.io/name: worker
 spec:
+  # replicas ставит runner.py на каждой фазе; значение сверяется ассертом в Ф0
+  # и пишется в env.json. В git лежит 0, чтобы стенд не начинал потреблять
+  # сообщения самопроизвольно после apply.
   replicas: 0
   strategy:
     type: Recreate
@@ -17,7 +20,16 @@ spec:
       labels:
         app.kubernetes.io/name: worker
     spec:
+      # Kubelet впрыскивает переменные за каждый Service в неймспейсе:
+      # WORKER_PORT, WORKER_SERVICE_HOST и родня. Они попадают под полиси-
+      # префикс WORKER_ и ссорятся с ассертом «непрочитанных ключей нет»,
+      # а заодно засоряют окружение, которое мы объявили воспроизводимым.
+      enableServiceLinks: false
+
+      # Бюджет остановки: drain 20 с + закрытие consumer group + 5 с на
+      # HTTP-shutdown. Превышение видно как SIGKILL в событиях пода.
       terminationGracePeriodSeconds: 30
+
       securityContext:
         runAsNonRoot: true
         runAsUser: 65532
@@ -25,8 +37,10 @@ spec:
         fsGroup: 65532
       containers:
         - name: worker
-          image: worker:g
-          imagePullPolicy: IfNotPresent
+          # Тег подставляет kustomize (images.newTag) значением g<git-sha>.
+          # Литерал здесь — только имя образа.
+          image: worker
+          imagePullPolicy: Never
 
           securityContext:
             readOnlyRootFilesystem: true
@@ -52,15 +66,21 @@ spec:
             - configMapRef:
                 name: worker-arm-config
 
+          # Единственная переменная вне ConfigMap: пароль. DSN собирается
+          # воркером из PG_HOST/PG_PORT/PG_DATABASE/PG_USER/PG_SSLMODE, чтобы
+          # у адреса БД был один источник правды, а не два.
           env:
             - name: PG_PASSWORD
               valueFrom:
                 secretKeyRef:
                   name: auction-db-secret
                   key: auction_user_password
-            - name: DATABASE_DSN
-              value: "postgres://auction_user:$(PG_PASSWORD)@pgbouncer:6432/auction?sslmode=disable"
 
+          # livenessProbe снята намеренно: перезапуск пода — это ребаланс
+          # группы, обнуление Sigma n / Sigma n^2 и переигранные офсеты, то
+          # есть тихая порча арма. Рестарт переведён из механизма починки в
+          # детектор недействительности (И-13); правило живёт
+          # в prometheusrule-guards.yaml (§4.9).
           readinessProbe:
             httpGet:
               path: /ready

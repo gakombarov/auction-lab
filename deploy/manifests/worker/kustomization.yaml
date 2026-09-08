@@ -7,6 +7,9 @@ resources:
   - deployment.yaml
   - service.yaml
 
+# Хеш-суффикс имени НЕ отключён намеренно: смена арма меняет имя ConfigMap,
+# что гарантирует новые поды со свежим окружением. Хеш отрендеренного arm.env
+# идёт в env.json.
 configMapGenerator:
   - name: worker-arm-config
     envs:
@@ -14,4 +17,7 @@ configMapGenerator:
 
 images:
   - name: worker
-    newTag: g7f3a91c
+    # Значение проставляет `make worker-image`: g<git-sha> собранного образа.
+    # gPLACEHOLDER здесь — маркер: check-worker-image.sh падает, если он дожил
+    # до кластера.
+    newTag: gPLACEHOLDER

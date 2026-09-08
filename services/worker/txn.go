@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"errors"
+	"fmt"
 	"sort"
 	"time"
 
@@ -22,20 +23,28 @@ type BidPayload struct {
 }
 
 type TxnExecutor struct {
-	pool     *pgxpool.Pool
-	metrics  *WorkerMetrics
-	mNominal int
+	pool         *pgxpool.Pool
+	metrics      *WorkerMetrics
+	mNominal     int
+	currentArmID string
 }
 
-func NewTxnExecutor(pool *pgxpool.Pool, metrics *WorkerMetrics, mNominal int) *TxnExecutor {
+func NewTxnExecutor(pool *pgxpool.Pool, metrics *WorkerMetrics, mNominal int, currentArmID string) *TxnExecutor {
 	return &TxnExecutor{
-		pool:     pool,
-		metrics:  metrics,
-		mNominal: mNominal,
+		pool:         pool,
+		metrics:      metrics,
+		mNominal:     mNominal,
+		currentArmID: currentArmID,
 	}
 }
 
 func (e *TxnExecutor) ExecuteTxn(ctx context.Context, payload *BidPayload) (*TxnTimings, error) {
+	if payload.ArmID != e.currentArmID {
+		e.metrics.ArmMismatchTotal.Inc()
+		e.metrics.BidsFailedTotal.WithLabelValues("arm_mismatch").Inc()
+		return nil, fmt.Errorf("arm_id mismatch: payload=%s, worker=%s", payload.ArmID, e.currentArmID)
+	}
+
 	if len(payload.LotIDs) == 0 {
 		e.metrics.BidsFailedTotal.WithLabelValues("empty_payload").Inc()
 		return nil, errors.New("lot_ids is empty")
@@ -83,14 +92,36 @@ func (e *TxnExecutor) ExecuteTxn(ctx context.Context, payload *BidPayload) (*Txn
 		return nil, err
 	}
 
+	// Порядок захвата проверяется по факту, а не по форме плана. На текущей
+	// схеме планировщик отдаёт LockRows -> Index Scan по lots_pkey и Sort
+	// выкидывает: выход индексного скана по = ANY уже упорядочен. Но стоит
+	// статистике сдвинуться в сторону Bitmap Heap Scan — и без Sort порядок
+	// станет физическим, то есть недетерминированным, а дедлоки появятся
+	// механизмом, которого в модели нет. Сканирование id бесплатно: строки
+	// всё равно вычитываются.
 	locked := 0
+	var prevID int64
+	outOfOrder := false
 	for rows.Next() {
+		var id int64
+		if err = rows.Scan(&id); err != nil {
+			rows.Close()
+			e.handleTxError(err)
+			return nil, err
+		}
+		if locked > 0 && id <= prevID {
+			outOfOrder = true
+		}
+		prevID = id
 		locked++
 	}
 	rows.Close()
 	if err = rows.Err(); err != nil {
 		e.handleTxError(err)
 		return nil, err
+	}
+	if outOfOrder {
+		e.metrics.LockOrderViolation.Inc()
 	}
 	timings.TLockAcquired = time.Now()
 
@@ -118,7 +149,6 @@ func (e *TxnExecutor) ExecuteTxn(ctx context.Context, payload *BidPayload) (*Txn
 		return nil, err
 	}
 
-
 	e.assertRowCount("update", tag.RowsAffected(), len(sortedIDs))
 
 	timings.TCommitStart = time.Now()
@@ -137,7 +167,6 @@ func (e *TxnExecutor) ExecuteTxn(ctx context.Context, payload *BidPayload) (*Txn
 
 	return timings, nil
 }
-
 
 func (e *TxnExecutor) assertRowCount(stage string, got int64, wantPayload int) {
 	if got != int64(wantPayload) {

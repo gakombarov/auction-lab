@@ -13,9 +13,10 @@ import (
 )
 
 type WorkerTask struct {
-	Payload *BidPayload
-	Done    chan struct{}
-	Err     error
+	Payload  *BidPayload
+	Enqueued time.Time
+	Done     chan struct{}
+	Err      error
 }
 
 type WorkerPool struct {
@@ -23,6 +24,7 @@ type WorkerPool struct {
 	taskQueue   chan *WorkerTask
 	executor    *TxnExecutor
 	keff        *KeffCounter
+	metrics     *WorkerMetrics
 
 	wg       sync.WaitGroup
 	ctx      context.Context
@@ -33,33 +35,52 @@ type WorkerPool struct {
 
 // InitPgxPool создаёт пул с полностью зафиксированным жизненным циклом соединений.
 //
-// MaxConnLifetime/MaxConnIdleTime = 0 в pgxpool означают НЕ «бесконечно», а
-// «истекло в момент создания»: maxAgeTime = time.Now().Add(0), и с pgx v5.10.0
-// Acquire уничтожает протухшее соединение до выдачи, из-за чего каждый Acquire
-// падает с «too many failed attempts acquiring connection». Отсюда явные
-// большие величины, заведомо превышающие длительность самого долгого арма.
-func InitPgxPool(ctx context.Context, dsn string, maxConns int32) (*pgxpool.Pool, error) {
-	cfg, err := pgxpool.ParseConfig(dsn)
+// MaxConnLifetime/MaxConnIdleTime/HealthCheckPeriod приходят из конфигурации и
+// проверены в LoadConfig на строгую положительность. Ноль в pgxpool означает НЕ
+// «бесконечно», а «истекло в момент создания»: maxAgeTime = time.Now().Add(0),
+// и с pgx v5.10.0 Acquire уничтожает протухшее соединение до выдачи, из-за чего
+// каждый Acquire падает с «too many failed attempts acquiring connection».
+func InitPgxPool(ctx context.Context, cfg *Config) (*pgxpool.Pool, error) {
+	poolCfg, err := pgxpool.ParseConfig(cfg.DatabaseDSN)
 	if err != nil {
 		return nil, fmt.Errorf("parse dsn: %w", err)
 	}
 
-	cfg.MaxConns = maxConns
-	cfg.MinConns = maxConns
-	cfg.MaxConnLifetime = 24 * time.Hour
-	cfg.MaxConnLifetimeJitter = 0
-	cfg.MaxConnIdleTime = 24 * time.Hour
-	cfg.HealthCheckPeriod = 1 * time.Minute
+	poolCfg.MaxConns = cfg.PoolMaxConns
+	poolCfg.MinConns = cfg.PoolMinConns
+	poolCfg.MaxConnLifetime = cfg.PoolMaxConnLifetime
+	poolCfg.MaxConnLifetimeJitter = cfg.PoolLifetimeJitter
+	poolCfg.MaxConnIdleTime = cfg.PoolMaxConnIdleTime
+	poolCfg.HealthCheckPeriod = cfg.PoolHealthCheckPeriod
 
 	// Обязательно для PgBouncer в transaction mode: клиент не должен
 	// полагаться на именованные prepared statements.
-	cfg.ConnConfig.DefaultQueryExecMode = pgx.QueryExecModeSimpleProtocol
+	poolCfg.ConnConfig.DefaultQueryExecMode = pgx.QueryExecModeSimpleProtocol
 
-	log.Printf("[INIT] PgxPool Config: MaxConns=%d, MinConns=%d, MaxConnLifetime=%v, MaxConnLifetimeJitter=%v, MaxConnIdleTime=%v, HealthCheckPeriod=%v, ExecMode=%v",
-		cfg.MaxConns, cfg.MinConns, cfg.MaxConnLifetime, cfg.MaxConnLifetimeJitter,
-		cfg.MaxConnIdleTime, cfg.HealthCheckPeriod, cfg.ConnConfig.DefaultQueryExecMode)
+	// Тот же формат `cfg KEY=value (источник)`, что у Config.Dump: здесь
+	// печатаются значения, ФАКТИЧЕСКИ уехавшие в pgxpool, а не то, что мы
+	// намеревались туда положить.
+	pgxDump := []struct {
+		key   string
+		value any
+	}{
+		{"PGX_MAX_CONNS", poolCfg.MaxConns},
+		{"PGX_MIN_CONNS", poolCfg.MinConns},
+		{"PGX_MAX_CONN_LIFETIME", poolCfg.MaxConnLifetime},
+		{"PGX_MAX_CONN_LIFETIME_JITTER", poolCfg.MaxConnLifetimeJitter},
+		{"PGX_MAX_CONN_IDLE_TIME", poolCfg.MaxConnIdleTime},
+		{"PGX_HEALTH_CHECK_PERIOD", poolCfg.HealthCheckPeriod},
+		{"PGX_EXEC_MODE", poolCfg.ConnConfig.DefaultQueryExecMode},
+		{"PGX_HOST", poolCfg.ConnConfig.Host},
+		{"PGX_PORT", poolCfg.ConnConfig.Port},
+		{"PGX_DATABASE", poolCfg.ConnConfig.Database},
+		{"PGX_USER", poolCfg.ConnConfig.User},
+	}
+	for _, d := range pgxDump {
+		log.Printf("[INIT] cfg %s=%v (derived)", d.key, d.value)
+	}
 
-	pool, err := pgxpool.NewWithConfig(ctx, cfg)
+	pool, err := pgxpool.NewWithConfig(ctx, poolCfg)
 	if err != nil {
 		return nil, fmt.Errorf("create pool: %w", err)
 	}
@@ -118,13 +139,14 @@ func WaitPoolWarm(ctx context.Context, pool *pgxpool.Pool, want int32, timeout t
 	}
 }
 
-func NewWorkerPool(concurrency int, queueCap int, executor *TxnExecutor, keff *KeffCounter) *WorkerPool {
+func NewWorkerPool(concurrency int, queueCap int, executor *TxnExecutor, keff *KeffCounter, metrics *WorkerMetrics) *WorkerPool {
 	ctx, cancel := context.WithCancel(context.Background())
 	return &WorkerPool{
 		concurrency: concurrency,
 		taskQueue:   make(chan *WorkerTask, queueCap),
 		executor:    executor,
 		keff:        keff,
+		metrics:     metrics,
 		ctx:         ctx,
 		cancel:      cancel,
 		quit:        make(chan struct{}),
@@ -142,8 +164,9 @@ func (p *WorkerPool) Start() {
 // consumer — это и есть backpressure.
 func (p *WorkerPool) Submit(ctx context.Context, payload *BidPayload) (*WorkerTask, error) {
 	task := &WorkerTask{
-		Payload: payload,
-		Done:    make(chan struct{}),
+		Payload:  payload,
+		Enqueued: time.Now(),
+		Done:     make(chan struct{}),
 	}
 
 	select {
@@ -154,6 +177,7 @@ func (p *WorkerPool) Submit(ctx context.Context, payload *BidPayload) (*WorkerTa
 	case <-p.ctx.Done():
 		return nil, errors.New("worker pool stopped")
 	case p.taskQueue <- task:
+		p.metrics.QueueDepth.Set(float64(len(p.taskQueue)))
 		return task, nil
 	}
 }
@@ -184,6 +208,12 @@ func (p *WorkerPool) workerLoop() {
 }
 
 func (p *WorkerPool) execute(task *WorkerTask) {
+	// Ожидание в очереди — очередь в Go, а не в СУБД, и в T_resp модели не
+	// входит. Наблюдается отдельно: полная очередь означает, что узкое место
+	// — c горутин, а не скрытый буфер клиента Kafka.
+	p.metrics.QueueDepth.Set(float64(len(p.taskQueue)))
+	p.metrics.QueueWait.Observe(time.Since(task.Enqueued).Seconds())
+
 	_, err := p.executor.ExecuteTxn(p.ctx, task.Payload)
 	task.Err = err
 
@@ -227,6 +257,7 @@ func (p *WorkerPool) Stop(drainTimeout time.Duration) {
 			task.Err = context.Canceled
 			close(task.Done)
 		default:
+			p.metrics.QueueDepth.Set(0)
 			return
 		}
 	}

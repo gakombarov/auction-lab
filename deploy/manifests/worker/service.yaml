@@ -8,6 +8,8 @@ metadata:
 spec:
   type: ClusterIP
   clusterIP: None
+  # Prometheus обязан скрейпить под и в NotReady: последний скрейп с финальными
+  # счётчиками снимается уже после того, как воркер перестал быть готовым.
   publishNotReadyAddresses: true
   selector:
     app.kubernetes.io/name: worker
