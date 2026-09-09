@@ -40,6 +40,21 @@ func main() {
 	log.Printf("[INIT] cfg GOMAXPROCS=%d (runtime)", runtime.GOMAXPROCS(0))
 	log.Printf("[INIT] cfg GOGC=%d (runtime)", gogc)
 	log.Printf("[INIT] cfg GOMEMLIMIT=%d (runtime)", memLimit)
+
+	mods := map[string]string{
+		"github.com/IBM/sarama":   "unknown",
+		"github.com/jackc/pgx/v5": "unknown",
+	}
+	if bi, ok := debug.ReadBuildInfo(); ok {
+		for _, d := range bi.Deps {
+			if _, want := mods[d.Path]; want {
+				mods[d.Path] = d.Version
+			}
+		}
+	}
+	log.Printf("[INIT] cfg SARAMA_MODULE=%s (build)", mods["github.com/IBM/sarama"])
+	log.Printf("[INIT] cfg PGX_MODULE=%s (build)", mods["github.com/jackc/pgx/v5"])
+
 	cfg.Dump()
 
 	metrics := NewWorkerMetrics()

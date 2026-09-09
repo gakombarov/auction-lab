@@ -42,7 +42,7 @@ type WorkerMetrics struct {
 }
 
 func NewWorkerMetrics() *WorkerMetrics {
-	return &WorkerMetrics{
+	m := &WorkerMetrics{
 		ArmConfigInfo: promauto.NewGaugeVec(
 			prometheus.GaugeOpts{
 				Name: "worker_arm_config_info",
@@ -159,6 +159,18 @@ func NewWorkerMetrics() *WorkerMetrics {
 			Help: "Total messages discarded due to arm_id mismatch with current worker environment (arm invalid if non-zero)",
 		}),
 	}
+
+	for _, reason := range []string{
+		"serialization_failure", "deadlock", "query_canceled",
+		"context_canceled", "row_count_mismatch", "other",
+	} {
+		m.BidsFailedTotal.WithLabelValues(reason)
+	}
+	for _, stage := range []string{"lock", "update"} {
+		m.RowCountMismatch.WithLabelValues(stage)
+	}
+
+	return m
 }
 
 type PoolStatsCollector struct {
