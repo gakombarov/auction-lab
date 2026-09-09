@@ -37,12 +37,13 @@ WORKER_LABEL = app.kubernetes.io/name=worker
 GIT_SHA       = $(shell git rev-parse --short=12 HEAD 2>/dev/null)
 BUILDER_IMAGE ?= golang:1.27.0-bookworm
 
-.PHONY: check check-versions verify-pg-settings check-pgbouncer-config \
-        check-kafka-config check-kafka-metrics db-bootstrap db-seed db-reset db-reset-stats \
-        worker-image worker-test worker-pin-config check-worker-image check-worker-config check-worker
+PHONY: check check-runtime check-versions verify-pg-settings check-pgbouncer-config \
+       check-kafka-config check-kafka-metrics db-bootstrap db-seed db-reset db-reset-stats \
+       worker-image worker-test worker-dump-config worker-pin-config \
+       check-worker-image check-worker-config check-worker
 
-check: check-versions verify-pg-settings check-pgbouncer-config check-kafka-config check-kafka-metrics \
-       check-worker-image check-worker-config
+check: check-versions verify-pg-settings check-pgbouncer-config check-kafka-config check-kafka-metrics
+check-runtime: check-worker-image check-worker-config
 
 # --- И-17: versions.lock против кластера -----------------------------------
 # Сверка идёт с тем digest'ом, которым разрешается пулл: манифест пинит лист,
@@ -82,8 +83,8 @@ verify-pg-settings:
 	echo "И-18 (PostgreSQL): ok"
 
 check-pgbouncer-config:
-	@kubectl exec -n $(NAMESPACE) deploy/pgbouncer -- env PGPASSWORD="statspassword" \
-	  psql -h /tmp -p 6432 -U pgb_stats -d pgbouncer -c "SHOW CONFIG;" > /tmp/pgb-actual.txt \
+	@kubectl exec -n $(NAMESPACE) deploy/pgbouncer -- env PGPASSWORD="$(PGB_STATS_PW)" \
+    psql -h /tmp -p 6432 -U pgb_stats -d pgbouncer -c "SHOW CONFIG;" > /tmp/pgb-actual.txt \
 	  || { echo "ОСТАНОВ: не удалось снять SHOW CONFIG с PgBouncer"; exit 1; }
 	@[ -s /tmp/pgb-actual.txt ] || { echo "ОСТАНОВ: дамп PgBouncer пуст"; exit 1; }
 	@diff -u $(PBDIR)/pgbouncer-config-expected.txt /tmp/pgb-actual.txt \
@@ -151,89 +152,135 @@ db-reset:
 
 db-reset-stats:
 	$(PG_EXEC) -d auction -f - < db/006_reset_stats.sql
-
 # --- воркер (§4.6) ----------------------------------------------------------
 
-## Собрать образ воркера с тегом g<git-sha>, загрузить его в minikube
-## и записать Id в deploy/versions.lock. eval $(minikube docker-env) не
-## нужен — образ собирается в обычном Docker и сам копируется в minikube.
+# Волатильные ключи дампа: GIT_SHA меняется каждой сборкой, ARM_* — каждым
+# армом. В пине им не место. Прежний пин содержал оба набора, поэтому падал
+# после любого легального изменения, а единственным выходом был перепин —
+# который стирает весь смысл пина. Теперь каждый из трёх наборов сверяется
+# со своим настоящим источником: дефолты библиотек — с пином, ARM_* — с
+# отрендеренным arm.env, GIT_SHA — с тегом в манифесте.
+CFG_VOLATILE = ^(GIT_SHA|ARM_)
+
+# Ключи, отсутствие которых означает обрезанный ротацией лог, а не совпадение
+# конфигураций. Без гарда пустой хвост лога читается как дрейф, и ты будешь
+# искать дрейф там, где просто уехало начало.
+WORKER_CFG_REQUIRED = \
+  GIT_SHA GO_VERSION GOMAXPROCS GOGC GOMEMLIMIT \
+  ARM_ID ARM_M ARM_KEFF ARM_THETA ARM_R_MAX ARM_COMMIT_MODE ARM_KEY_MODE ARM_C \
+  DATABASE_DSN SARAMA_MODULE PGX_MODULE \
+  SARAMA_VERSION SARAMA_GROUP_STRATEGIES SARAMA_INITIAL_OFFSET \
+  SARAMA_AUTOCOMMIT_INTERVAL SARAMA_CHANNEL_BUFFER_SIZE SARAMA_FETCH_MAX \
+  PGX_EXEC_MODE PGX_MAX_CONNS PGX_MIN_CONNS PGX_HEALTH_CHECK_PERIOD \
+  WORKER_CONCURRENCY WORKER_QUEUE_CAP WORKER_DEDUP_CAP SHUTDOWN_DRAIN_TIMEOUT_MS
+
+## Собрать образ воркера с тегом g<git-sha>, загрузить в minikube,
+## записать пару тег+Id в deploy/versions.lock.
 worker-image:
 	@test -n "$(GIT_SHA)" || { echo "ОСТАНОВ: не git-репозиторий — sha брать неоткуда"; exit 1; }
-	@git diff --quiet && git diff --cached --quiet \
+	@# Из проверки чистоты исключены два файла, которые эта же цель и правит:
+	@# иначе повторная сборка того же коммита невозможна, а служебный коммит
+	@# «bump newTag» получает sha, не равный тегу собранного образа.
+	@git diff --quiet -- . ':(exclude)deploy/versions.lock' ':(exclude)$(WDIR)/kustomization.yaml' \
+	  && git diff --cached --quiet -- . ':(exclude)deploy/versions.lock' ':(exclude)$(WDIR)/kustomization.yaml' \
 	  || { echo "ОСТАНОВ: рабочее дерево грязное — образ получит sha коммита, которым не является"; exit 1; }
 	docker build -f services/worker/Dockerfile \
 	  --build-arg GIT_SHA=$(GIT_SHA) --build-arg BUILDER_IMAGE=$(BUILDER_IMAGE) \
 	  -t worker:g$(GIT_SHA) .
-	@# imagePullPolicy: Never в deployment.yaml требует, чтобы образ лежал
-	@# именно в рантайме minikube. minikube image load копирует его туда
-	@# из вашего обычного Docker сам — eval $$(minikube docker-env) больше
-	@# не нужен, и не важно, какой у minikube драйвер (docker/containerd/podman).
 	minikube image load worker:g$(GIT_SHA) -p $(MINIKUBE_PROFILE) \
 	  || { echo "ОСТАНОВ: не удалось загрузить образ в minikube (профиль $(MINIKUBE_PROFILE) запущен? minikube status -p $(MINIKUBE_PROFILE))"; exit 1; }
 	@sed -i.bak 's|^\( *newTag: \).*|\1g$(GIT_SHA)|' $(WDIR)/kustomization.yaml \
 	  && rm -f $(WDIR)/kustomization.yaml.bak
 	@id=$$(docker image inspect --format '{{.Id}}' worker:g$(GIT_SHA)); \
-	if grep -q '^WORKER_IMAGE_ID=' deploy/versions.lock 2>/dev/null; then \
-	  sed -i.bak "s|^WORKER_IMAGE_ID=.*|WORKER_IMAGE_ID=\"$$id\"|" deploy/versions.lock && rm -f deploy/versions.lock.bak; \
-	else \
-	  printf '\n%s\n' "WORKER_IMAGE_ID=\"$$id\"" >> deploy/versions.lock; \
-	fi; \
+	sed -i.bak -e '/^WORKER_IMAGE_TAG=/d' -e '/^WORKER_IMAGE_ID=/d' deploy/versions.lock; \
+	rm -f deploy/versions.lock.bak; \
+	printf 'WORKER_IMAGE_TAG="g%s"\nWORKER_IMAGE_ID="%s"\n' "$(GIT_SHA)" "$$id" >> deploy/versions.lock; \
 	echo "OK: worker:g$(GIT_SHA) = $$id записан в deploy/versions.lock"
 
-## Интеграционный тест ядра транзакции. Требует отдельно поднятый порт-форвард:
+## Интеграционный тест ядра транзакции. Требует порт-форвард:
 ##   kubectl port-forward -n $(NAMESPACE) svc/postgres 5432:5432
+## Внимание: тест пишет в lots напрямую, мимо PgBouncer. После него база
+## непригодна для измеряемого арма без make db-seed.
 worker-test:
 	cd services/worker && \
 	  WORKER_TEST_DSN="postgres://auction_user:$(WORKER_PW)@127.0.0.1:5432/auction?sslmode=disable" go vet ./... && \
 	  WORKER_TEST_DSN="postgres://auction_user:$(WORKER_PW)@127.0.0.1:5432/auction?sslmode=disable" go test -count=1 -v ./...
 
-# --- И-17: образ воркера в кластере ------------------------------------------
-# В отличие от Kafka/Strimzi/экспортёров, у worker нет внешнего реестра и нет
-# плавающего тега: каждая сборка получает уникальный g<git-sha>, а сборка на
-# грязном дереве запрещена (см. worker-image). Подменить содержимое под тем же
-# тегом неоткуда, поэтому сверять байтовый digest тут не с чем и незачем —
-# `docker image inspect .Id` (адресация Docker) и `imageID` пода после
-# `minikube image load` (адресация containerd/CRI, пересчитанная заново при
-# импорте) — две разные схемы, они не совпадут строка-в-строку даже для
-# идентичного содержимого. Проверяем то, что реально может разъехаться:
-# тег в манифесте == тег у пода (не забыли kubectl apply) и под реально
-# поднялся на этом теге (образ физически долетел до рантайма).
+# --- И-17: образ воркера ----------------------------------------------------
+# Сверяем три вещи, каждую в её собственной схеме адресации:
+#   1. тег в манифесте == тег в versions.lock == тег, на котором бежит под;
+#   2. Id образа под этим тегом в хостовом docker == WORKER_IMAGE_ID из lock
+#      (одна схема адресации, сравнение корректно);
+#   3. все Running-поды бегут на одном и том же imageID рантайма.
+# Чего НЕ сверяем: docker .Id против imageID пода. После minikube image load
+# это две разные схемы (docker vs CRI, digest пересчитан при импорте), они не
+# обязаны совпасть строка-в-строку даже для идентичного содержимого.
+# Межарменное постоянство образа — забота env.json и runner.py (§4.10),
+# поэтому runtime-id здесь печатается, а не пинится: пин превратил бы
+# легальную пересборку в тот же тупик, что был у конфигурационного пина.
 
 check-worker-image:
-	@tag=$$(sed -n 's/^ *newTag: *//p' $(WDIR)/kustomization.yaml); \
+	@source deploy/versions.lock; \
+	tag=$$(sed -n 's/^ *newTag: *//p' $(WDIR)/kustomization.yaml); \
 	[ -n "$$tag" ] || { echo "ОСТАНОВ: в $(WDIR)/kustomization.yaml нет newTag"; exit 1; }; \
-	[ "$$tag" != "gPLACEHOLDER" ] || { echo "ОСТАНОВ: newTag = gPLACEHOLDER — образ ни разу не собирали, сначала make worker-image"; exit 1; }; \
-	img=$$(kubectl get pod -n $(NAMESPACE) -l $(WORKER_LABEL) -o jsonpath='{.items[0].spec.containers[0].image}' 2>/dev/null); \
-	[ -n "$$img" ] || { echo "ОСТАНОВ: под воркера недоступен (replicas: 0?)"; exit 1; }; \
-	[ "$$img" = "worker:$$tag" ] \
-	  || { echo "ОСТАНОВ: И-17, worker: под бежит на $$img, а $(WDIR)/kustomization.yaml просит worker:$$tag — манифест не переприменяли"; exit 1; }; \
-	ready=$$(kubectl get pod -n $(NAMESPACE) -l $(WORKER_LABEL) -o jsonpath='{.items[0].status.containerStatuses[0].ready}' 2>/dev/null); \
-	[ "$$ready" = "true" ] \
-	  || { echo "ОСТАНОВ: И-17, worker: контейнер не ready (ready=$$ready) — вероятно ErrImageNeverPull или CrashLoop"; exit 1; }; \
-	echo "И-17 (worker): ok ($$img)"
+	[ "$$tag" != "gPLACEHOLDER" ] || { echo "ОСТАНОВ: newTag = gPLACEHOLDER — сначала make worker-image"; exit 1; }; \
+	[ "$$tag" = "$$WORKER_IMAGE_TAG" ] \
+	  || { echo "ОСТАНОВ: И-17: манифест просит $$tag, versions.lock описывает $$WORKER_IMAGE_TAG"; exit 1; }; \
+	got=$$(docker image inspect --format '{{.Id}}' "worker:$$tag" 2>/dev/null); \
+	[ -n "$$got" ] || { echo "ОСТАНОВ: И-17: образа worker:$$tag нет в хостовом docker — пересобрать"; exit 1; }; \
+	[ "$$got" = "$$WORKER_IMAGE_ID" ] \
+	  || { echo "ОСТАНОВ: И-17: под тегом $$tag лежит $$got, lock ждёт $$WORKER_IMAGE_ID"; exit 1; }; \
+	pods=$$(kubectl get pod -n $(NAMESPACE) -l $(WORKER_LABEL) --field-selector=status.phase=Running \
+	        -o jsonpath='{range .items[*]}{.metadata.name}{" "}{.spec.containers[0].image}{" "}{.status.containerStatuses[0].imageID}{" "}{.status.containerStatuses[0].ready}{"\n"}{end}' 2>/dev/null); \
+	[ -n "$$pods" ] || { echo "ОСТАНОВ: нет Running-подов воркера (replicas: 0?)"; exit 1; }; \
+	rid=""; \
+	while read -r name img iid ready; do \
+	  [ -n "$$name" ] || continue; \
+	  [ "$$img" = "worker:$$tag" ] \
+	    || { echo "ОСТАНОВ: И-17: под $$name бежит на $$img, манифест просит worker:$$tag — не переприменяли"; exit 1; }; \
+	  [ "$$ready" = "true" ] \
+	    || { echo "ОСТАНОВ: И-17: под $$name не ready ($$ready) — ErrImageNeverPull или CrashLoop"; exit 1; }; \
+	  if [ -z "$$rid" ]; then rid="$$iid"; fi; \
+	  [ "$$iid" = "$$rid" ] \
+	    || { echo "ОСТАНОВ: И-17: поды воркера бегут на разном содержимом: $$iid ≠ $$rid"; exit 1; }; \
+	done <<< "$$pods"; \
+	echo "И-17 (worker): ok · тег $$tag · docker $$WORKER_IMAGE_ID"; \
+	echo "WORKER_RUNTIME_IMAGE_ID=\"$$rid\"    # ← эту строку в env.json прогона"
 
-# --- И-18: эффективная конфигурация воркера ---------------------------------
-# Тот же порядок, что у остальных check-*: снять дамп, проверить что он вообще
-# снялся, только потом сравнивать. `[INIT] cfg KEY=value (source)` — источник
-# в скобках это и есть механизм, которым это ловится: ключ из ConfigMap,
-# который код не читает, здесь просто не появится, а дефолт библиотеки
-# появится с source=default вместо ожидаемого env.
+# --- эффективная конфигурация воркера ---------------------------------------
 
-check-worker-config:
-	@pod=$$(kubectl get pod -n $(NAMESPACE) -l $(WORKER_LABEL) -o jsonpath='{.items[0].metadata.name}' 2>/dev/null); \
-	[ -n "$$pod" ] || { echo "ОСТАНОВ: под воркера недоступен (replicas: 0?)"; exit 1; }; \
-	kubectl logs -n $(NAMESPACE) "$$pod" | sed -n 's/.*\[INIT\] cfg \(.*\)$$/\1/p' | sort -u > /tmp/worker-config-actual.txt; \
-	[ -s /tmp/worker-config-actual.txt ] || { echo "ОСТАНОВ: дамп конфигурации воркера пуст"; exit 1; }
-	@diff -u $(WDIR)/worker-config-expected.txt /tmp/worker-config-actual.txt \
-	  || { echo "ОСТАНОВ: И-18, worker config drift!"; exit 1; }
-	@echo "И-18 (worker): ok"
+worker-dump-config:
+	@pod=$$(kubectl get pod -n $(NAMESPACE) -l $(WORKER_LABEL) --field-selector=status.phase=Running \
+	        -o jsonpath='{.items[0].metadata.name}' 2>/dev/null); \
+	[ -n "$$pod" ] || { echo "ОСТАНОВ: нет Running-подов воркера (replicas: 0?)"; exit 1; }; \
+	kubectl logs -n $(NAMESPACE) "$$pod" \
+	  | sed -n 's/.*\[INIT\] cfg \(.*\)$$/\1/p' | LC_ALL=C sort -u > /tmp/worker-cfg-actual.txt; \
+	[ -s /tmp/worker-cfg-actual.txt ] || { echo "ОСТАНОВ: дамп конфигурации воркера пуст"; exit 1; }; \
+	miss=""; \
+	for k in $(WORKER_CFG_REQUIRED); do \
+	  grep -q "^$$k=" /tmp/worker-cfg-actual.txt || miss="$$miss $$k"; \
+	done; \
+	[ -z "$$miss" ] \
+	  || { echo "ОСТАНОВ: дамп неполон — лог обрезан ротацией или воркер не дошёл до инициализации Kafka:$$miss"; exit 1; }; \
+	echo "дамп снят с пода $$pod: $$(wc -l < /tmp/worker-cfg-actual.txt) строк"
 
-## Запинить эффективную конфигурацию воркера — разово, на контрольном арме.
-worker-pin-config:
-	@pod=$$(kubectl get pod -n $(NAMESPACE) -l $(WORKER_LABEL) -o jsonpath='{.items[0].metadata.name}' 2>/dev/null); \
-	[ -n "$$pod" ] || { echo "ОСТАНОВ: под воркера недоступен"; exit 1; }; \
-	kubectl logs -n $(NAMESPACE) "$$pod" | sed -n 's/.*\[INIT\] cfg \(.*\)$$/\1/p' | sort -u > $(WDIR)/worker-config-expected.txt; \
-	echo "OK: запинено $$(wc -l < $(WDIR)/worker-config-expected.txt) строк в $(WDIR)/worker-config-expected.txt"
+check-worker-config: worker-dump-config
+	@grep -Ev '$(CFG_VOLATILE)' /tmp/worker-cfg-actual.txt > /tmp/worker-cfg-stable.txt; \
+	diff -u $(WDIR)/worker-config-expected.txt /tmp/worker-cfg-stable.txt \
+	  || { echo "ОСТАНОВ: дефолты библиотек разошлись с запиненными — смотри колонку (default)"; exit 1; }
+	@sed -n 's/^\(ARM_[A-Z_]*\)=\(.*\)$$/\1=\2 (env)/p' $(WDIR)/arm.env | LC_ALL=C sort > /tmp/worker-arm-want.txt; \
+	grep -E '^ARM_' /tmp/worker-cfg-actual.txt | grep -v '^ARM_C=' > /tmp/worker-arm-got.txt; \
+	diff -u /tmp/worker-arm-want.txt /tmp/worker-arm-got.txt \
+	  || { echo "ОСТАНОВ: арм в поде ≠ отрендеренному arm.env — под старый или ConfigMap не переприменяли"; exit 1; }
+	@want=$$(sed -n 's/^ *newTag: *g//p' $(WDIR)/kustomization.yaml); \
+	grep -q "^GIT_SHA=$$want (build)$$" /tmp/worker-cfg-actual.txt \
+	  || { echo "ОСТАНОВ: GIT_SHA в поде ≠ newTag $$want — бежит другой образ"; exit 1; }
+	@echo "worker config: дефолты = пину, ARM_* = arm.env, GIT_SHA = тегу"
 
-## Оба чек-а воркера одной командой, без остального check.
+## Запинить дефолты библиотек. Один раз за жизнь проекта: волатильные ключи
+## из пина исключены, поэтому ни новая сборка, ни новый арм перепина не требуют.
+worker-pin-config: worker-dump-config
+	@grep -Ev '$(CFG_VOLATILE)' /tmp/worker-cfg-actual.txt > $(WDIR)/worker-config-expected.txt; \
+	echo "OK: запинено $$(wc -l < $(WDIR)/worker-config-expected.txt) строк без GIT_SHA и ARM_*"
+
 check-worker: check-worker-image check-worker-config
