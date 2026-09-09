@@ -20,4 +20,4 @@ images:
     # Значение проставляет `make worker-image`: g<git-sha> собранного образа.
     # gPLACEHOLDER здесь — маркер: check-worker-image.sh падает, если он дожил
     # до кластера.
-    newTag: gb03ced350abe
+    newTag: g2882c1af3a89
