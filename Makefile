@@ -2,6 +2,12 @@ SHELL := /bin/bash
 .SHELLFLAGS := -o pipefail -c
 
 NAMESPACE ?= auction-lab
+
+# У этого стенда minikube поднят под именем профиля auction-cluster, а не
+# дефолтным "minikube" — отсюда контекст kubectl тоже называется
+# auction-cluster. `minikube image load` без -p ищет профиль "minikube" и
+# падает с "cluster does not exist", даже когда кластер реально работает.
+MINIKUBE_PROFILE ?= auction-cluster
 K ?= 16000
 RMAX ?= 16
 
@@ -148,9 +154,9 @@ db-reset-stats:
 
 # --- воркер (§4.6) ----------------------------------------------------------
 
-## Собрать образ воркера с тегом g<git-sha> и записать Id в deploy/versions.lock.
-## Для minikube образ должен лежать в его собственном демоне:
-##   eval $(minikube docker-env) && make worker-image
+## Собрать образ воркера с тегом g<git-sha>, загрузить его в minikube
+## и записать Id в deploy/versions.lock. eval $(minikube docker-env) не
+## нужен — образ собирается в обычном Docker и сам копируется в minikube.
 worker-image:
 	@test -n "$(GIT_SHA)" || { echo "ОСТАНОВ: не git-репозиторий — sha брать неоткуда"; exit 1; }
 	@git diff --quiet && git diff --cached --quiet \
@@ -158,13 +164,19 @@ worker-image:
 	docker build -f services/worker/Dockerfile \
 	  --build-arg GIT_SHA=$(GIT_SHA) --build-arg BUILDER_IMAGE=$(BUILDER_IMAGE) \
 	  -t worker:g$(GIT_SHA) .
+	@# imagePullPolicy: Never в deployment.yaml требует, чтобы образ лежал
+	@# именно в рантайме minikube. minikube image load копирует его туда
+	@# из вашего обычного Docker сам — eval $$(minikube docker-env) больше
+	@# не нужен, и не важно, какой у minikube драйвер (docker/containerd/podman).
+	minikube image load worker:g$(GIT_SHA) -p $(MINIKUBE_PROFILE) \
+	  || { echo "ОСТАНОВ: не удалось загрузить образ в minikube (профиль $(MINIKUBE_PROFILE) запущен? minikube status -p $(MINIKUBE_PROFILE))"; exit 1; }
 	@sed -i.bak 's|^\( *newTag: \).*|\1g$(GIT_SHA)|' $(WDIR)/kustomization.yaml \
 	  && rm -f $(WDIR)/kustomization.yaml.bak
 	@id=$$(docker image inspect --format '{{.Id}}' worker:g$(GIT_SHA)); \
 	if grep -q '^WORKER_IMAGE_ID=' deploy/versions.lock 2>/dev/null; then \
 	  sed -i.bak "s|^WORKER_IMAGE_ID=.*|WORKER_IMAGE_ID=\"$$id\"|" deploy/versions.lock && rm -f deploy/versions.lock.bak; \
 	else \
-	  echo "WORKER_IMAGE_ID=\"$$id\"" >> deploy/versions.lock; \
+	  printf '\n%s\n' "WORKER_IMAGE_ID=\"$$id\"" >> deploy/versions.lock; \
 	fi; \
 	echo "OK: worker:g$(GIT_SHA) = $$id записан в deploy/versions.lock"
 
@@ -175,20 +187,30 @@ worker-test:
 	  WORKER_TEST_DSN="postgres://auction_user:$(WORKER_PW)@127.0.0.1:5432/auction?sslmode=disable" go vet ./... && \
 	  WORKER_TEST_DSN="postgres://auction_user:$(WORKER_PW)@127.0.0.1:5432/auction?sslmode=disable" go test -count=1 -v ./...
 
-# --- И-17: образ воркера против versions.lock -------------------------------
-# Тот же принцип, что у check-versions: сверяем digest/Id, которым фактически
-# разрешился пулл у kubelet, а не то, что "должно было" собраться.
+# --- И-17: образ воркера в кластере ------------------------------------------
+# В отличие от Kafka/Strimzi/экспортёров, у worker нет внешнего реестра и нет
+# плавающего тега: каждая сборка получает уникальный g<git-sha>, а сборка на
+# грязном дереве запрещена (см. worker-image). Подменить содержимое под тем же
+# тегом неоткуда, поэтому сверять байтовый digest тут не с чем и незачем —
+# `docker image inspect .Id` (адресация Docker) и `imageID` пода после
+# `minikube image load` (адресация containerd/CRI, пересчитанная заново при
+# импорте) — две разные схемы, они не совпадут строка-в-строку даже для
+# идентичного содержимого. Проверяем то, что реально может разъехаться:
+# тег в манифесте == тег у пода (не забыли kubectl apply) и под реально
+# поднялся на этом теге (образ физически долетел до рантайма).
 
 check-worker-image:
-	@source deploy/versions.lock; \
-	[ -n "$$WORKER_IMAGE_ID" ] || { echo "ОСТАНОВ: WORKER_IMAGE_ID нет в deploy/versions.lock — сначала make worker-image"; exit 1; }; \
-	got=$$(kubectl get pod -n $(NAMESPACE) -l $(WORKER_LABEL) \
-	       -o jsonpath='{.items[0].status.containerStatuses[0].imageID}' 2>/dev/null); \
-	[ -n "$$got" ] || { echo "ОСТАНОВ: под воркера недоступен (replicas: 0?)"; exit 1; }; \
-	got=$${got#docker://}; \
-	[ "$$got" = "$$WORKER_IMAGE_ID" ] \
-	  || { echo "ОСТАНОВ: И-17, worker: под $$got ≠ lock $$WORKER_IMAGE_ID"; exit 1; }; \
-	echo "И-17 (worker): ok"
+	@tag=$$(sed -n 's/^ *newTag: *//p' $(WDIR)/kustomization.yaml); \
+	[ -n "$$tag" ] || { echo "ОСТАНОВ: в $(WDIR)/kustomization.yaml нет newTag"; exit 1; }; \
+	[ "$$tag" != "gPLACEHOLDER" ] || { echo "ОСТАНОВ: newTag = gPLACEHOLDER — образ ни разу не собирали, сначала make worker-image"; exit 1; }; \
+	img=$$(kubectl get pod -n $(NAMESPACE) -l $(WORKER_LABEL) -o jsonpath='{.items[0].spec.containers[0].image}' 2>/dev/null); \
+	[ -n "$$img" ] || { echo "ОСТАНОВ: под воркера недоступен (replicas: 0?)"; exit 1; }; \
+	[ "$$img" = "worker:$$tag" ] \
+	  || { echo "ОСТАНОВ: И-17, worker: под бежит на $$img, а $(WDIR)/kustomization.yaml просит worker:$$tag — манифест не переприменяли"; exit 1; }; \
+	ready=$$(kubectl get pod -n $(NAMESPACE) -l $(WORKER_LABEL) -o jsonpath='{.items[0].status.containerStatuses[0].ready}' 2>/dev/null); \
+	[ "$$ready" = "true" ] \
+	  || { echo "ОСТАНОВ: И-17, worker: контейнер не ready (ready=$$ready) — вероятно ErrImageNeverPull или CrashLoop"; exit 1; }; \
+	echo "И-17 (worker): ok ($$img)"
 
 # --- И-18: эффективная конфигурация воркера ---------------------------------
 # Тот же порядок, что у остальных check-*: снять дамп, проверить что он вообще

@@ -61,19 +61,6 @@ func (h *ConsumerGroupHandler) Cleanup(sarama.ConsumerGroupSession) error {
 	return nil
 }
 
-// ConsumeClaim.
-//
-// Политика офсетов, принятая осознанно и записанная в PROJECT_STATE:
-// сообщение помечается по факту ЗАВЕРШЕНИЯ обработки независимо от исхода
-// транзакции. Ретраев нет — повтор упавшей ставки исказил бы X и внёс бы
-// корреляцию между отказами и нагрузкой, которой нет в модели. Отказы
-// полностью учитываются в worker_bids_failed_total.
-//
-// Пометка идёт из отдельной горутины, чтобы офсет не уезжал вперёд задач,
-// стоящих в очереди. sarama продвигает офсет монотонно, поэтому при падении
-// пода теряются только незавершённые сообщения между двумя автокоммитами.
-// Рестарт пода в окне замера и без того делает арм недействительным (И-13),
-// так что потеря здесь ничего дополнительно не портит.
 func (h *ConsumerGroupHandler) ConsumeClaim(sess sarama.ConsumerGroupSession, claim sarama.ConsumerGroupClaim) error {
 	for {
 		select {
@@ -92,9 +79,6 @@ func (h *ConsumerGroupHandler) ConsumeClaim(sess sarama.ConsumerGroupSession, cl
 				continue
 			}
 
-			// seq = 0 означает, что шлюз не проставил номер, и дедупликатор
-			// для этого сообщения выключен. Молчаливое выключение детектора
-			// неотличимо от его отсутствия, поэтому оно считается.
 			if payload.Seq == 0 {
 				h.metrics.SeqMissingTotal.Inc()
 			} else if h.dedup.CheckAndMark(payload.Seq) {
@@ -131,15 +115,8 @@ type KafkaConsumer struct {
 func NewKafkaConsumer(cfg *Config, pool *WorkerPool, dedup *SeqDeduplicator, metrics *WorkerMetrics) (*KafkaConsumer, error) {
 	sCfg := sarama.NewConfig()
 	sCfg.Version = sarama.V3_6_0_0
-	// ChannelBufferSize задан НА ПАРТИЦИЮ: при 64 партициях дефолтные 256
-	// прячут 16384 сообщения перед ограниченной очередью пула.
 	sCfg.ChannelBufferSize = cfg.KafkaChannelBufferSize
 
-	// Кооперативный ребаланс, а не eager sticky. Каждый eager-ребаланс —
-	// stop-the-world на всю группу, а политики Б и Н различаются числом
-	// событий масштабирования: на eager сравнение политик получает
-	// систематическую фору для той, что масштабируется реже. Стратегия
-	// stateful, поэтому экземпляр создаётся здесь и не переиспользуется.
 	sCfg.Consumer.Group.Rebalance.GroupStrategies = []sarama.BalanceStrategy{
 		sarama.NewBalanceStrategyCooperativeSticky(),
 	}
@@ -147,10 +124,6 @@ func NewKafkaConsumer(cfg *Config, pool *WorkerPool, dedup *SeqDeduplicator, met
 	sCfg.Consumer.Offsets.AutoCommit.Enable = true
 	sCfg.Consumer.Offsets.AutoCommit.Interval = cfg.CommitInterval
 
-	// Хартбиты в sarama живут в отдельной горутине, поэтому блокировка
-	// ConsumeClaim под backpressure сессию не рвёт. Превышение
-	// MaxProcessingTime лишь снимает партицию с фетча и перерегистрирует её —
-	// дефолтные 100 мс дают постоянную болтанку на фоне транзакций в десятки мс.
 	sCfg.Consumer.MaxProcessingTime = cfg.KafkaMaxProcessingTime
 	sCfg.Consumer.MaxWaitTime = cfg.KafkaMaxWaitTime
 	sCfg.Consumer.Fetch.Min = cfg.KafkaFetchMin
@@ -178,12 +151,6 @@ func NewKafkaConsumer(cfg *Config, pool *WorkerPool, dedup *SeqDeduplicator, met
 	}, nil
 }
 
-// logSaramaConfig дампит ЭФФЕКТИВНЫЕ значения, прочитанные из объекта конфига.
-// Литералов в этой функции быть не должно: смысл дампа в том, что ему верят
-// без перечитывания кода. Формат — тот же `cfg KEY=value (источник)`, что и у
-// Config.Dump, чтобы обе части снимались одним grep'ом и сверялись одним
-// файлом. Источник здесь всегда derived: значения приходят из Config, чей
-// собственный источник уже напечатан выше.
 func logSaramaConfig(sCfg *sarama.Config) {
 	strategies := make([]string, 0, len(sCfg.Consumer.Group.Rebalance.GroupStrategies))
 	for _, s := range sCfg.Consumer.Group.Rebalance.GroupStrategies {

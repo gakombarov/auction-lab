@@ -18,21 +18,10 @@ import (
 	"github.com/prometheus/client_golang/prometheus/promhttp"
 )
 
-// gitSHA проставляется линкером: -ldflags "-X main.gitSHA=<sha>".
-// Символ обязан существовать в исходнике: -X по несуществующему символу
-// линкер игнорирует молча, и образ выходит неидентифицируемым.
 var gitSHA string
 
-// dbPoolRef позволяет поднять HTTP-сервер ДО инициализации пула: иначе во
-// время прогрева проба получает connection refused вместо осмысленного 503,
-// а при неудачном прогреве под уходит в CrashLoopBackOff без единой метрики.
 var dbPoolRef atomic.Pointer[pgxpool.Pool]
 
-// ready — защёлка готовности. Ставится один раз, после прогрева пула, и больше
-// не снимается. Проба обязана читать атомик, а не состояние пула: при
-// MaxConns = c под насыщением любое обращение к пулу мигает ровно в
-// интересной точке замера, а перезапуска (liveness снята) при этом всё равно
-// не происходит — значит мигание даёт только шум в эндпоинтах.
 var ready atomic.Bool
 
 func main() {
@@ -42,11 +31,6 @@ func main() {
 		log.Fatalf("[FATAL] build: gitSHA пуст — образ неидентифицируем; сборка обязана передать -ldflags -X main.gitSHA=<sha>")
 	}
 
-	// Рантайм читается ОБРАТНО, а не эхом переменных окружения: GOGC и
-	// GOMEMLIMIT могут быть заданы, не применены или переопределены.
-	// SetGCPercent(-1) выключает GC и возвращает прежнее значение — его
-	// обязательно ставят на место. У SetMemoryLimit(-1) семантика другая:
-	// отрицательный аргумент лимит не меняет, только читает.
 	gogc := debug.SetGCPercent(-1)
 	debug.SetGCPercent(gogc)
 	memLimit := debug.SetMemoryLimit(-1)
@@ -109,9 +93,6 @@ func main() {
 	log.Println("[SHUTDOWN] Signal received, stopping components")
 	ready.Store(false)
 
-	// Порядок обязателен: сначала перестаём забирать сообщения, затем
-	// дренируем уже принятые, и только потом гасим HTTP — чтобы Prometheus
-	// успел снять последний скрейп с финальными счётчиками.
 	if err := consumer.Close(); err != nil {
 		log.Printf("[SHUTDOWN] Consumer close: %v", err)
 	}
@@ -130,17 +111,11 @@ func startHTTPServer(cfg *Config) *http.Server {
 	mux := http.NewServeMux()
 	mux.Handle("/metrics", promhttp.Handler())
 
-	// Liveness: процесс жив. Не должен зависеть от состояния пула, иначе
-	// kubelet начнёт перезапускать под во время затяжного прогрева.
-	// В манифесте livenessProbe снята вовсе: перезапуск пода — ребаланс,
-	// обнуление Sigma n и переигранные офсеты, то есть тихая порча арма.
 	mux.HandleFunc("/healthz", func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write([]byte("ok"))
 	})
 
-	// Readiness: защёлка, поставленная после прогрева пула. Ни одного
-	// обращения к пулу.
 	mux.HandleFunc("/ready", func(w http.ResponseWriter, r *http.Request) {
 		if !ready.Load() {
 			w.WriteHeader(http.StatusServiceUnavailable)

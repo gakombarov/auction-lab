@@ -2,7 +2,6 @@ package main
 
 import "sync"
 
-// SeqDeduplicator — кольцевой фильтр повторов по payload.seq.
 type SeqDeduplicator struct {
 	mu       sync.Mutex
 	capacity int
@@ -24,7 +23,6 @@ func NewSeqDeduplicator(capacity int, metrics *WorkerMetrics) *SeqDeduplicator {
 	}
 }
 
-// CheckAndMark возвращает true, если seq уже встречался в окне ёмкости.
 func (d *SeqDeduplicator) CheckAndMark(seq uint64) bool {
 	if seq == 0 {
 		return false

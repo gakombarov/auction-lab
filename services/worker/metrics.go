@@ -6,12 +6,6 @@ import (
 	"github.com/prometheus/client_golang/prometheus/promauto"
 )
 
-// latencyBuckets покрывает 1 мс … 34 с.
-//
-// Прежние 25 бакетов упирались в 3,2 с. Точечные оценки берутся из _sum/_count
-// и от потолка не зависят, но Ф4 (перегрузка, метастабильный отказ) загоняет
-// T_resp за 3,2 с целиком в +Inf, и квантили в этой фазе становятся
-// бессмысленными — ровно там, где по ним и надо смотреть.
 func latencyBuckets() []float64 {
 	return prometheus.ExponentialBuckets(0.001, 1.4, 32)
 }
@@ -56,8 +50,6 @@ func NewWorkerMetrics() *WorkerMetrics {
 			},
 			[]string{"arm_id", "m", "k_eff", "theta", "c", "r_max", "commit_mode", "key_mode"},
 		),
-		// Идентификация бинаря в метриках, а не только в логе: env.json
-		// сверяется с рядом, а не с человеком, читающим kubectl logs.
 		BuildInfo: promauto.NewGaugeVec(
 			prometheus.GaugeOpts{
 				Name: "worker_build_info",
@@ -85,8 +77,6 @@ func NewWorkerMetrics() *WorkerMetrics {
 			Name: "worker_duplicate_total",
 			Help: "Total duplicate payload sequence numbers dropped (lower bound: window is per-pod)",
 		}),
-		// Молчаливое выключение дедупликатора неотличимо от его отсутствия:
-		// seq = 0 пропускает любое сообщение мимо фильтра.
 		SeqMissingTotal: promauto.NewCounter(prometheus.CounterOpts{
 			Name: "worker_seq_missing_total",
 			Help: "Messages arriving without payload.seq: dedup is disabled for them (arm invalid if non-zero)",
@@ -102,9 +92,6 @@ func NewWorkerMetrics() *WorkerMetrics {
 			},
 			[]string{"stage"},
 		),
-		// Детектор недетерминированного порядка захвата: строки из
-		// FOR UPDATE пришли не по возрастанию id. Ненулевое значение
-		// означает, что дедлоки могут возникать механизмом вне модели.
 		LockOrderViolation: promauto.NewCounter(prometheus.CounterOpts{
 			Name: "worker_lock_order_violation_total",
 			Help: "Locking SELECT returned rows out of ascending id order (arm invalid if non-zero)",
@@ -135,8 +122,6 @@ func NewWorkerMetrics() *WorkerMetrics {
 			Buckets: prometheus.LinearBuckets(0.0, 0.05, 21),
 		}),
 
-		// Доказательство, что узкое место — c горутин, а не скрытый буфер
-		// внутри sarama: при насыщении очередь обязана стоять полной.
 		QueueDepth: promauto.NewGauge(prometheus.GaugeOpts{
 			Name: "worker_queue_depth",
 			Help: "Tasks waiting in the bounded worker queue (full queue means backpressure is real)",
@@ -208,15 +193,12 @@ func NewPoolStatsCollector(getPool func() *pgxpool.Pool) *PoolStatsCollector {
 		acquiredConns:     d("worker_pgxpool_acquired_conns", "Conns currently held by goroutines"),
 		constructingConns: d("worker_pgxpool_constructing_conns", "Conns whose construction is still in progress"),
 
-		newConns:        d("worker_pgxpool_new_conns_total", "Cumulative conns opened (growth after F0 means pool breathing, arm invalid)"),
-		lifetimeDestroy: d("worker_pgxpool_lifetime_destroyed_total", "Conns destroyed due to MaxConnLifetime"),
-		idleDestroy:     d("worker_pgxpool_idle_destroyed_total", "Conns destroyed due to MaxConnIdleTime"),
-		acquireCount:    d("worker_pgxpool_acquire_count_total", "Cumulative successful Acquire calls"),
-		// AcquireDuration — суммарная длительность ВСЕХ успешных Acquire,
-		// включая мгновенные. Это НЕ время ожидания.
-		acquireDuration: d("worker_pgxpool_acquire_duration_seconds_total", "Cumulative duration of all successful Acquire calls (not a wait time)"),
-		canceledAcquire: d("worker_pgxpool_canceled_acquire_total", "Acquire calls canceled by context"),
-		// Вот это — время ожидания. Go-сторонний аналог cl_waiting у PgBouncer.
+		newConns:         d("worker_pgxpool_new_conns_total", "Cumulative conns opened (growth after F0 means pool breathing, arm invalid)"),
+		lifetimeDestroy:  d("worker_pgxpool_lifetime_destroyed_total", "Conns destroyed due to MaxConnLifetime"),
+		idleDestroy:      d("worker_pgxpool_idle_destroyed_total", "Conns destroyed due to MaxConnIdleTime"),
+		acquireCount:     d("worker_pgxpool_acquire_count_total", "Cumulative successful Acquire calls"),
+		acquireDuration:  d("worker_pgxpool_acquire_duration_seconds_total", "Cumulative duration of all successful Acquire calls (not a wait time)"),
+		canceledAcquire:  d("worker_pgxpool_canceled_acquire_total", "Acquire calls canceled by context"),
 		emptyAcquire:     d("worker_pgxpool_empty_acquire_count_total", "Acquires that had to wait because the pool was empty"),
 		emptyAcquireWait: d("worker_pgxpool_empty_acquire_wait_seconds_total", "Cumulative wait time caused by an empty pool (Go-side analogue of cl_waiting)"),
 	}

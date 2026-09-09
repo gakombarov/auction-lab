@@ -33,13 +33,6 @@ type WorkerPool struct {
 	quitOnce sync.Once
 }
 
-// InitPgxPool создаёт пул с полностью зафиксированным жизненным циклом соединений.
-//
-// MaxConnLifetime/MaxConnIdleTime/HealthCheckPeriod приходят из конфигурации и
-// проверены в LoadConfig на строгую положительность. Ноль в pgxpool означает НЕ
-// «бесконечно», а «истекло в момент создания»: maxAgeTime = time.Now().Add(0),
-// и с pgx v5.10.0 Acquire уничтожает протухшее соединение до выдачи, из-за чего
-// каждый Acquire падает с «too many failed attempts acquiring connection».
 func InitPgxPool(ctx context.Context, cfg *Config) (*pgxpool.Pool, error) {
 	poolCfg, err := pgxpool.ParseConfig(cfg.DatabaseDSN)
 	if err != nil {
@@ -53,13 +46,8 @@ func InitPgxPool(ctx context.Context, cfg *Config) (*pgxpool.Pool, error) {
 	poolCfg.MaxConnIdleTime = cfg.PoolMaxConnIdleTime
 	poolCfg.HealthCheckPeriod = cfg.PoolHealthCheckPeriod
 
-	// Обязательно для PgBouncer в transaction mode: клиент не должен
-	// полагаться на именованные prepared statements.
 	poolCfg.ConnConfig.DefaultQueryExecMode = pgx.QueryExecModeSimpleProtocol
 
-	// Тот же формат `cfg KEY=value (источник)`, что у Config.Dump: здесь
-	// печатаются значения, ФАКТИЧЕСКИ уехавшие в pgxpool, а не то, что мы
-	// намеревались туда положить.
 	pgxDump := []struct {
 		key   string
 		value any
@@ -95,11 +83,6 @@ func InitPgxPool(ctx context.Context, cfg *Config) (*pgxpool.Pool, error) {
 	return pool, nil
 }
 
-// EstablishedConns — число полностью установленных соединений.
-//
-// Stat().TotalConns() = ConstructingConns + AcquiredConns + IdleConns, то есть
-// включает соединения, которые ещё СТРОЯТСЯ. Гейт прогрева по TotalConns
-// снимается раньше времени. Вычитаем строящиеся.
 func EstablishedConns(pool *pgxpool.Pool) int32 {
 	if pool == nil {
 		return 0
@@ -108,10 +91,6 @@ func EstablishedConns(pool *pgxpool.Pool) int32 {
 	return s.TotalConns() - s.ConstructingConns()
 }
 
-// WaitPoolWarm блокируется до полного прогрева пула.
-//
-// MinConns создаются фоновой горутиной внутри pgxpool, а Ping гарантирует
-// ровно одно соединение. Без этого гейта Ф0 стартует на холодном пуле.
 func WaitPoolWarm(ctx context.Context, pool *pgxpool.Pool, want int32, timeout time.Duration) error {
 	started := time.Now()
 	deadline := started.Add(timeout)
@@ -160,8 +139,6 @@ func (p *WorkerPool) Start() {
 	}
 }
 
-// Submit кладёт задачу в очередь. При переполнении блокирует поток Kafka
-// consumer — это и есть backpressure.
 func (p *WorkerPool) Submit(ctx context.Context, payload *BidPayload) (*WorkerTask, error) {
 	task := &WorkerTask{
 		Payload:  payload,
@@ -182,9 +159,6 @@ func (p *WorkerPool) Submit(ctx context.Context, payload *BidPayload) (*WorkerTa
 	}
 }
 
-// workerLoop приоритезирует разбор очереди над выходом: пока в очереди есть
-// задачи, quit не рассматривается. Нужно для graceful drain при scale-down,
-// который KEDA выполняет прямо внутри Ф3.
 func (p *WorkerPool) workerLoop() {
 	defer p.wg.Done()
 
@@ -208,19 +182,12 @@ func (p *WorkerPool) workerLoop() {
 }
 
 func (p *WorkerPool) execute(task *WorkerTask) {
-	// Ожидание в очереди — очередь в Go, а не в СУБД, и в T_resp модели не
-	// входит. Наблюдается отдельно: полная очередь означает, что узкое место
-	// — c горутин, а не скрытый буфер клиента Kafka.
 	p.metrics.QueueDepth.Set(float64(len(p.taskQueue)))
 	p.metrics.QueueWait.Observe(time.Since(task.Enqueued).Seconds())
 
 	_, err := p.executor.ExecuteTxn(p.ctx, task.Payload)
 	task.Err = err
 
-	// K_eff считается ТОЛЬКО по закоммиченным транзакциям: откат не
-	// инкрементирует lots.bid_count, и учёт откатов здесь развёл бы
-	// воркерный Sigma n с эталоном в БД. Смещение при этом не случайное —
-	// падают преимущественно транзакции на самых горячих строках.
 	if err == nil {
 		p.keff.Observe(task.Payload.LotIDs)
 	}
@@ -228,10 +195,6 @@ func (p *WorkerPool) execute(task *WorkerTask) {
 	close(task.Done)
 }
 
-// Stop даёт воркерам drainTimeout на завершение текущих транзакций, после чего
-// отменяет их принудительно. Резкая отмена пишет всплеск context_canceled
-// в bids_failed_total, поэтому drainTimeout должен быть меньше
-// terminationGracePeriodSeconds пода.
 func (p *WorkerPool) Stop(drainTimeout time.Duration) {
 	p.quitOnce.Do(func() { close(p.quit) })
 

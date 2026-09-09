@@ -100,8 +100,6 @@ func (l *loader) errf(format string, args ...any) {
 	l.errs = append(l.errs, fmt.Sprintf(format, args...))
 }
 
-// lookup помечает ключ прочитанным независимо от того, задан он или нет:
-// «прочитан» здесь означает «код о нём знает».
 func (l *loader) lookup(key string) (string, bool) {
 	l.used[key] = true
 	val, ok := os.LookupEnv(key)
@@ -120,8 +118,6 @@ func (l *loader) str(key, def string) string {
 	return def
 }
 
-// required не имеет дефолта: отсутствие ключа — отказ старта, а не тихая
-// подстановка.
 func (l *loader) required(key string, pattern *regexp.Regexp) string {
 	val, ok := l.lookup(key)
 	if !ok {
@@ -130,8 +126,6 @@ func (l *loader) required(key string, pattern *regexp.Regexp) string {
 		return ""
 	}
 	if pattern != nil && !pattern.MatchString(val) {
-		// Проверка по ФОРМЕ, а не по пустоте: непустой плейсхолдер
-		// `{{ arm_id }}` проверку на пустоту проходит (прецедент 2026-09-07).
 		l.errf("%s=%q не соответствует форме %s", key, val, pattern.String())
 	}
 	l.record(key, val, srcEnv)
@@ -201,10 +195,6 @@ func (l *loader) derived(key, value string) {
 	l.record(key, value, srcDerived)
 }
 
-// assertAllRead — вторая половина механизма источников: ключ, объявленный в
-// ConfigMap и не прочитанный ни одним параметром, валит старт. Без этого
-// PG_POOL_HEALTH_CHECK_PERIOD_SEC может годами лежать в arm.env, пока код
-// берёт дефолт pgx (прецедент 2026-09-07).
 func (l *loader) assertAllRead() {
 	for _, kv := range os.Environ() {
 		key, _, _ := strings.Cut(kv, "=")
@@ -228,7 +218,6 @@ func LoadConfig() *Config {
 	l := newLoader()
 	cfg := &Config{}
 
-	// --- идентификация арма -------------------------------------------------
 	cfg.ArmID = l.required("ARM_ID", armIDPattern)
 	cfg.M = l.requiredNum("ARM_M", 1, 64)
 	cfg.Keff = l.requiredNum("ARM_KEFF", 1, 1e9)
@@ -246,7 +235,6 @@ func LoadConfig() *Config {
 		l.errf("ARM_KEY_MODE=%q: допустимы random и lot_id (H7)", cfg.KeyMode)
 	}
 
-	// --- PostgreSQL ---------------------------------------------------------
 	pgHost := l.str("PG_HOST", "pgbouncer")
 	pgPort := l.str("PG_PORT", "6432")
 	pgDatabase := l.str("PG_DATABASE", "auction")
@@ -254,13 +242,7 @@ func LoadConfig() *Config {
 	pgSSLMode := l.str("PG_SSLMODE", "disable")
 	pgPassword := l.secret("PG_PASSWORD")
 
-	// DSN собирается здесь, а не в манифесте: иначе PG_HOST/PORT/DATABASE/USER
-	// лежат в ConfigMap мёртвым грузом, а фактический адрес БД живёт в
-	// deployment.yaml — два источника правды на один параметр.
 	cfg.DatabaseDSN = buildDSN(pgHost, pgPort, pgDatabase, pgUser, pgPassword, pgSSLMode)
-	// Отредактированный DSN собирается строкой, а не через url.UserPassword:
-	// экранирование превратило бы маску в %2A%2A%2A и сделало бы дамп
-	// нечитаемым при сверке.
 	cfg.DatabaseDSNRedacted = fmt.Sprintf("postgres://%s:***@%s/%s?sslmode=%s",
 		pgUser, net.JoinHostPort(pgHost, pgPort), pgDatabase, pgSSLMode)
 	l.derived("DATABASE_DSN", cfg.DatabaseDSNRedacted)
@@ -271,12 +253,8 @@ func LoadConfig() *Config {
 	cfg.PoolMaxConnIdleTime = l.durVal("PG_POOL_MAX_CONN_IDLE_TIME_SEC", time.Second, 86400*time.Second)
 	cfg.PoolHealthCheckPeriod = l.durVal("PG_POOL_HEALTH_CHECK_PERIOD_SEC", time.Second, 86400*time.Second)
 	cfg.PoolLifetimeJitter = l.durVal("PG_POOL_MAX_CONN_LIFETIME_JITTER_SEC", time.Second, 0)
-	// Наполнение серверного пула PgBouncer с нуля замерено в 133 с (§4.3).
-	// Дефолт 60 с заставлял воркер сдаваться раньше, чем БД готова, и это
-	// выглядело как поломка воркера.
 	cfg.PoolWarmupTimeout = l.durVal("POOL_WARMUP_TIMEOUT_MS", time.Millisecond, 300*time.Second)
 
-	// --- Kafka --------------------------------------------------------------
 	brokersStr := l.str("KAFKA_BOOTSTRAP_SERVERS", "auction-cluster-kafka-bootstrap:9092")
 	for _, b := range strings.Split(brokersStr, ",") {
 		if b = strings.TrimSpace(b); b != "" {
@@ -292,15 +270,11 @@ func LoadConfig() *Config {
 	cfg.KafkaHeartbeatInterval = l.durVal("KAFKA_HEARTBEAT_INTERVAL_MS", time.Millisecond, 6*time.Second)
 	cfg.KafkaRebalanceTimeout = l.durVal("KAFKA_REBALANCE_TIMEOUT_MS", time.Millisecond, 30*time.Second)
 	cfg.KafkaMaxWaitTime = l.durVal("KAFKA_MAX_WAIT_TIME_MS", time.Millisecond, 500*time.Millisecond)
-	// ChannelBufferSize у sarama — НА ПАРТИЦИЮ. При 64 партициях дефолтные 256
-	// дают 16384 сообщения скрытого буфера ПЕРЕД ограниченной очередью пула,
-	// после чего backpressure перестаёт быть backpressure.
 	cfg.KafkaChannelBufferSize = l.intVal("KAFKA_CHANNEL_BUFFER_SIZE", 16)
 	cfg.KafkaFetchMin = int32(l.intVal("KAFKA_FETCH_MIN_BYTES", 1))
 	cfg.KafkaFetchDefault = int32(l.intVal("KAFKA_FETCH_DEFAULT_BYTES", 65536))
 	cfg.KafkaFetchMax = int32(l.intVal("KAFKA_FETCH_MAX_BYTES", 262144))
 
-	// --- воркер -------------------------------------------------------------
 	cfg.Concurrency = l.intVal("WORKER_CONCURRENCY", 24)
 	cfg.QueueCap = l.intVal("WORKER_QUEUE_CAP", 96)
 	cfg.DedupCap = l.intVal("WORKER_DEDUP_CAP", 50000)
@@ -325,8 +299,6 @@ func LoadConfig() *Config {
 }
 
 func validate(cfg *Config, l *loader) {
-	// Пул не дышит. Ноль в pgxpool означает «истёк в момент создания», а не
-	// «бесконечно», — та же ловушка, что server_lifetime = 0 в PgBouncer.
 	if cfg.PoolMaxConnLifetime <= 0 || cfg.PoolMaxConnIdleTime <= 0 || cfg.PoolHealthCheckPeriod <= 0 {
 		l.errf("PG_POOL_MAX_CONN_LIFETIME_SEC/IDLE_TIME_SEC/HEALTH_CHECK_PERIOD_SEC должны быть > 0: " +
 			"ноль в pgxpool означает «истекло в момент создания», а не «бесконечно»")
@@ -369,9 +341,6 @@ func buildDSN(host, port, database, user, password, sslMode string) string {
 	return u.String()
 }
 
-// Dump печатает эффективную конфигурацию по одной строке на ключ, с источником
-// каждого значения. Формат стабильный и отсортированный: строки снимаются из
-// лога пода и сверяются с запиненным файлом целью make check-worker-config.
 func (c *Config) Dump() {
 	entries := make([]configEntry, len(c.entries))
 	copy(entries, c.entries)
