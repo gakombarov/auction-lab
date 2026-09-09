@@ -1,0 +1,32 @@
+apiVersion: v1
+kind: Pod
+metadata:
+  name: kafka-cli
+  namespace: auction-lab
+  labels:
+    app.kubernetes.io/name: kafka-cli
+spec:
+  restartPolicy: Never
+  enableServiceLinks: false
+  containers:
+    - name: kafka-cli
+      image: quay.io/strimzi/kafka@sha256:e90a1a74af4226f3ca4d1ebef3ab13bdb09754ae17ca4c1444f7fcbb0ca8ea9a
+      workingDir: /opt/kafka
+      command: ["sleep", "infinity"]
+      env:
+        - name: KAFKA_HEAP_OPTS
+          value: "-Xms64m -Xmx256m"
+      resources:
+        requests:
+          cpu: 100m
+          memory: 128Mi
+        limits:
+          cpu: 500m
+          memory: 512Mi
+      volumeMounts:
+        - name: tmp
+          mountPath: /tmp
+  volumes:
+    - name: tmp
+      emptyDir:
+        sizeLimit: 256Mi
