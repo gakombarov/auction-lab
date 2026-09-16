@@ -5,7 +5,6 @@ use (
 	./pkg/model
 	./pkg/telemetry
 	./pkg/zipf
-	./services/gateway
 	./services/observer
 	./services/worker
 )
