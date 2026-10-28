@@ -7,7 +7,7 @@ import (
 	"testing"
 )
 
-func TestDetermenism(t *testing.T) {
+func TestDeterminism(t *testing.T) {
 	dist, err := New(16000, 0.8)
 	if err != nil {
 		t.Fatalf("New failed: %v", err)
@@ -23,7 +23,7 @@ func TestDetermenism(t *testing.T) {
 		s1, err1 := dist.SampleSet(r1, 4, buf1)
 		s2, err2 := dist.SampleSet(r2, 4, buf2)
 		if err1 != nil || err2 != nil {
-			t.Fatalf("unexpected errorL %v, %v", err1, err2)
+			t.Fatalf("unexpected error: %v, %v", err1, err2)
 		}
 		for j := range s1 {
 			if s1[j] != s2[j] {

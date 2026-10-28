@@ -67,7 +67,7 @@ func (d *Dist) SampleSet(r *rand.Rand, m int, dst []int32) ([]int32, error) {
 	const maxAttempts = 100
 
 	if m <= 0 || m > int(d.k) {
-		return nil, errors.New("zipf: m must be in range k and greater or equal zero")
+		return nil, errors.New("zipf: m must be in [1, k]")
 	}
 	if cap(dst) < m {
 		dst = make([]int32, 0, m)
