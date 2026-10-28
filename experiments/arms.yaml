@@ -1,0 +1,217 @@
+# experiments/arms.yaml — матрица армов.
+# Канон: ARCHITECTURE.md §7.2 (группы и числа), §7.3 (тиры); PROJECT_STATE.md §5.1 (стенды).
+# Числа берутся только отсюда (И-18). Поля s и k_eff_measured дописывает
+# `kcal --write`; руками их не править.
+# K_eff вне групп A–D — у контрольных армов ПРЕДПОЛОЖЕНИЕ: базовая точка = a_th_030
+# (θ 0.3, m 4, K_eff 715). В §7.2 числами не записано — подтверди до прогона.
+k: 16000
+arms:
+  # группа A — со-варьирование K_eff(θ) при N_crit ≈ 150 → H2, H3, H4
+  - arm_id: a_th_005
+    group: A
+    tier: 1
+    stand: A # + Ф4/Ф5 на стенде B (решение 30)
+    theta: 0.05
+    m: 4
+    k_eff: 119
+    s: 0.9419
+    k_eff_measured: 118.8
+  - arm_id: a_th_018
+    group: A
+    tier: 1
+    stand: A # + Ф4/Ф5 на стенде B (решение 30)
+    theta: 0.18
+    m: 4
+    k_eff: 429
+    s: 0.7987
+    k_eff_measured: 427.1
+  - arm_id: a_th_030
+    group: A
+    tier: 1
+    stand: A # + арм-мост на стенде B (решение 25); базовая точка
+    theta: 0.30
+    m: 4
+    k_eff: 715
+    s: 0.7465
+    k_eff_measured: 712.1
+  - arm_id: a_th_050
+    group: A
+    tier: 1
+    stand: A
+    theta: 0.50
+    m: 4
+    k_eff: 1192
+    s: 0.6948
+    k_eff_measured: 1187.5
+  - arm_id: a_th_080
+    group: A
+    tier: 1
+    stand: A
+    theta: 0.80
+    m: 4
+    k_eff: 1907
+    s: 0.6460
+    k_eff_measured: 1900.4
+  - arm_id: a_th_100
+    group: A
+    tier: 1
+    stand: A # + Ф4/Ф5 на стенде B (решение 30)
+    theta: 1.00
+    m: 4
+    k_eff: 2384
+    s: 0.6219
+    k_eff_measured: 2377.0
+  # группа B — m при K_eff = 400, θ = 0.3 → H1, показатель m⁻²
+  - arm_id: a_m_2
+    group: B
+    tier: 1
+    stand: A # + Ф4/Ф5 на стенде B (решение 30)
+    theta: 0.30
+    m: 2
+    k_eff: 400
+    s: 0.8022
+    k_eff_measured: 398.7
+  - arm_id: a_m_3
+    group: B
+    tier: 1
+    stand: A
+    theta: 0.30
+    m: 3
+    k_eff: 400
+    s: 0.8041
+    k_eff_measured: 398.3
+  - arm_id: a_m_4
+    group: B
+    tier: 1
+    stand: A
+    theta: 0.30
+    m: 4
+    k_eff: 400
+    s: 0.8059
+    k_eff_measured: 398.4
+  - arm_id: a_m_6
+    group: B
+    tier: 1
+    stand: A
+    theta: 0.30
+    m: 6
+    k_eff: 400
+    s: 0.8095
+    k_eff_measured: 399.7
+  # группа C — K_eff при m = 4, θ = 0.3 → H1, показатель K_eff⁺¹
+  - arm_id: a_k_250
+    group: C
+    tier: 1
+    stand: A # + Ф4/Ф5 на стенде B (решение 30)
+    theta: 0.30
+    m: 4
+    k_eff: 250
+    s: 0.8558
+    k_eff_measured: 249.1
+  - arm_id: a_k_500
+    group: C
+    tier: 1
+    stand: A
+    theta: 0.30
+    m: 4
+    k_eff: 500
+    s: 0.7829
+    k_eff_measured: 497.6
+  - arm_id: a_k_1000
+    group: C
+    tier: 1
+    stand: A
+    theta: 0.30
+    m: 4
+    k_eff: 1000
+    s: 0.7127
+    k_eff_measured: 995.5
+  - arm_id: a_k_1600
+    group: C
+    tier: 1
+    stand: A
+    theta: 0.30
+    m: 4
+    k_eff: 1600
+    s: 0.6644
+    k_eff_measured: 1595.5
+  # группа D — θ при K_eff = 900 → H1, показатель θ⁻¹
+  - arm_id: a_thk_030
+    group: D
+    tier: 2
+    stand: A
+    theta: 0.30
+    m: 4
+    k_eff: 900
+    s: 0.7233
+    k_eff_measured: 896.3
+  - arm_id: a_thk_045
+    group: D
+    tier: 2
+    stand: A
+    theta: 0.45
+    m: 4
+    k_eff: 900
+    s: 0.7233
+    k_eff_measured: 896.3
+  - arm_id: a_thk_060
+    group: D
+    tier: 2
+    stand: A
+    theta: 0.60
+    m: 4
+    k_eff: 900
+    s: 0.7233
+    k_eff_measured: 896.3
+  - arm_id: a_thk_090
+    group: D
+    tier: 2
+    stand: A
+    theta: 0.90
+    m: 4
+    k_eff: 900
+    s: 0.7233
+    k_eff_measured: 896.3
+  # группа E — контрольные (θ, m, K_eff — базовая точка, см. шапку)
+  - arm_id: a_ctl_inf # гейт: непересекающиеся диапазоны по слотам (решение 27), K_eff → ∞, калибровки нет
+    group: E
+    tier: 0
+    stand: A
+    theta: 0.30
+    m: 4
+  - arm_id: a_ctl_m1 # базовая точка при m = 1: цепей ожидания нет по построению
+    group: E
+    tier: 0
+    stand: A
+    theta: 0.30
+    m: 1
+    k_eff: 715
+    s: 0.7429
+    k_eff_measured: 714.5
+  - arm_id: a_ctl_key # базовая точка + ключ Kafka = lot_id → H7
+    group: E
+    tier: 1
+    stand: B
+    theta: 0.30
+    m: 4
+    k_eff: 715
+    s: 0.7465
+    k_eff_measured: 712.1
+  - arm_id: a_ctl_sync # базовая точка + synchronous_commit = on
+    group: E
+    tier: 2
+    stand: A
+    theta: 0.30
+    m: 4
+    k_eff: 715
+    s: 0.7465
+    k_eff_measured: 712.1
+  - arm_id: a_ctl_insert # базовая точка + INSERT в bids
+    group: E
+    tier: 2
+    stand: A
+    theta: 0.30
+    m: 4
+    k_eff: 715
+    s: 0.7465
+    k_eff_measured: 712.1
