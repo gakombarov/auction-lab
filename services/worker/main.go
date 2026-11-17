@@ -60,6 +60,7 @@ func main() {
 	metrics := NewWorkerMetrics()
 	metrics.ArmConfigInfo.WithLabelValues(
 		cfg.ArmID, cfg.M, cfg.Keff, cfg.Theta, cfg.C, cfg.RMax, cfg.CommitMode, cfg.KeyMode,
+		cfg.Source, cfg.ZipfS, cfg.T1Ms, cfg.T2Ms, cfg.T1Jitter,
 	).Set(1.0)
 	metrics.BuildInfo.WithLabelValues(gitSHA, runtime.Version()).Set(1.0)
 
@@ -85,33 +86,57 @@ func main() {
 	ready.Store(true)
 
 	keffCounter := NewKeffCounter(metrics)
-	dedup := NewSeqDeduplicator(cfg.DedupCap, metrics)
 	txnExecutor := NewTxnExecutor(dbPool, metrics, cfg.MNominal, cfg.ArmID)
 
-	workerPool := NewWorkerPool(cfg.Concurrency, cfg.QueueCap, txnExecutor, keffCounter, metrics)
-	workerPool.Start()
-	log.Printf("[WORKER] Started %d goroutines with queue capacity %d", cfg.Concurrency, cfg.QueueCap)
-
-	consumer, err := NewKafkaConsumer(cfg, workerPool, dedup, metrics)
-	if err != nil {
-		log.Fatalf("[FATAL] Init Kafka consumer failed: %v", err)
-	}
-
-	go func() {
-		log.Printf("[KAFKA] Starting consumer loop on topic '%s'", cfg.KafkaTopic)
-		if err := consumer.Run(ctx); err != nil {
-			log.Printf("[ERROR] Consumer run terminated: %v", err)
+	if cfg.Source == "self" {
+		// Стенд A: ни консьюмера, ни очереди, ни группы — ребалансу внутри
+		// окна неоткуда взяться.
+		var ranges []lotRange
+		if cfg.KeyMode == "disjoint_range" {
+			ranges, err = LoadSlotRanges(ctx, dbPool, cfg.PodOrdinal, cfg.Concurrency, cfg.MNominal)
+			if err != nil {
+				log.Fatalf("[FATAL] %v", err)
+			}
 		}
-	}()
+		selfLoop, err := NewSelfLoop(cfg, ranges, txnExecutor, keffCounter, metrics)
+		if err != nil {
+			log.Fatalf("[FATAL] Init self loop failed: %v", err)
+		}
+		selfLoop.Start()
+		log.Printf("[SELF] Started %d slots on pod ordinal %d, key_mode=%s", cfg.Concurrency, cfg.PodOrdinal, cfg.KeyMode)
 
-	<-ctx.Done()
-	log.Println("[SHUTDOWN] Signal received, stopping components")
-	ready.Store(false)
+		<-ctx.Done()
+		log.Println("[SHUTDOWN] Signal received, stopping self loop")
+		ready.Store(false)
+		selfLoop.Stop(cfg.DrainTimeout)
+	} else {
+		dedup := NewSeqDeduplicator(cfg.DedupCap, metrics)
 
-	if err := consumer.Close(); err != nil {
-		log.Printf("[SHUTDOWN] Consumer close: %v", err)
+		workerPool := NewWorkerPool(cfg.Concurrency, cfg.QueueCap, txnExecutor, keffCounter, metrics)
+		workerPool.Start()
+		log.Printf("[WORKER] Started %d goroutines with queue capacity %d", cfg.Concurrency, cfg.QueueCap)
+
+		consumer, err := NewKafkaConsumer(cfg, workerPool, dedup, metrics)
+		if err != nil {
+			log.Fatalf("[FATAL] Init Kafka consumer failed: %v", err)
+		}
+
+		go func() {
+			log.Printf("[KAFKA] Starting consumer loop on topic '%s'", cfg.KafkaTopic)
+			if err := consumer.Run(ctx); err != nil {
+				log.Printf("[ERROR] Consumer run terminated: %v", err)
+			}
+		}()
+
+		<-ctx.Done()
+		log.Println("[SHUTDOWN] Signal received, stopping components")
+		ready.Store(false)
+
+		if err := consumer.Close(); err != nil {
+			log.Printf("[SHUTDOWN] Consumer close: %v", err)
+		}
+		workerPool.Stop(cfg.DrainTimeout)
 	}
-	workerPool.Stop(cfg.DrainTimeout)
 
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()

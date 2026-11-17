@@ -10,6 +10,9 @@ NAMESPACE ?= auction-lab
 MINIKUBE_PROFILE ?= auction-cluster
 K ?= 16000
 RMAX ?= 16
+# c_max: lot_ranges режется на RMAX·C слотов (решение 27). Меньше 24 — у
+# арма с c = 24 не найдётся строк для старших слотов, воркер упадёт при старте.
+C ?= 24
 
 PG_EXEC = kubectl exec -i -n $(NAMESPACE) postgres-0 -- psql -U postgres -v ON_ERROR_STOP=1
 
@@ -17,7 +20,7 @@ AUCTION_PW  = $(shell kubectl get secret postgres-secret -n $(NAMESPACE) -o json
 OBSERVER_PW = $(shell kubectl get secret postgres-secret -n $(NAMESPACE) -o jsonpath='{.data.observer-password}' | base64 -d)
 
 # Секрет самого воркера — отдельный от postgres-secret (тот с bootstrap-ролями
-# выше), это тот, что реально смонтирован в Deployment/worker.
+# выше), это тот, что реально смонтирован в StatefulSet/worker.
 WORKER_PW = $(shell kubectl get secret -n $(NAMESPACE) auction-db-secret -o jsonpath='{.data.auction_user_password}' | base64 -d)
 
 # secretGenerator вешает hash-суффикс, поэтому имя ищется по префиксу.
@@ -144,7 +147,7 @@ db-bootstrap:
 	$(PG_EXEC) -d auction -f - < db/007_grants.sql
 
 db-seed:
-	sed -e 's/{{.K}}/$(K)/g' -e 's/{{.RMax}}/$(RMAX)/g' db/004_seed.sql.tmpl | $(PG_EXEC) -d auction
+	sed -e 's/{{.K}}/$(K)/g' -e 's/{{.RMax}}/$(RMAX)/g' -e 's/{{.C}}/$(C)/g' db/004_seed.sql.tmpl | $(PG_EXEC) -d auction
 	$(MAKE) db-reset-stats
 
 db-reset:
@@ -160,7 +163,7 @@ db-reset-stats:
 # который стирает весь смысл пина. Теперь каждый из трёх наборов сверяется
 # со своим настоящим источником: дефолты библиотек — с пином, ARM_* — с
 # отрендеренным arm.env, GIT_SHA — с тегом в манифесте.
-CFG_VOLATILE = ^(GIT_SHA|ARM_)
+CFG_VOLATILE = ^(GIT_SHA|ARM_|POD_)
 
 # Ключи, отсутствие которых означает обрезанный ротацией лог, а не совпадение
 # конфигураций. Без гарда пустой хвост лога читается как дрейф, и ты будешь
@@ -168,6 +171,7 @@ CFG_VOLATILE = ^(GIT_SHA|ARM_)
 WORKER_CFG_REQUIRED = \
   GIT_SHA GO_VERSION GOMAXPROCS GOGC GOMEMLIMIT \
   ARM_ID ARM_M ARM_KEFF ARM_THETA ARM_R_MAX ARM_COMMIT_MODE ARM_KEY_MODE ARM_C \
+  ARM_SOURCE ARM_K ARM_ZIPF_S ARM_T1_MS ARM_T2_MS ARM_T1_JITTER ARM_SEED POD_NAME POD_ORDINAL \
   DATABASE_DSN SARAMA_MODULE PGX_MODULE \
   SARAMA_VERSION SARAMA_GROUP_STRATEGIES SARAMA_INITIAL_OFFSET \
   SARAMA_AUTOCOMMIT_INTERVAL SARAMA_CHANNEL_BUFFER_SIZE SARAMA_FETCH_MAX \

@@ -1,17 +1,30 @@
 apiVersion: apps/v1
-kind: Deployment
+# StatefulSet, а не Deployment (вопрос 6 §9): решению 27 нужен номер пода r,
+# а у Deployment в имени пода только хеш. Ordinal 0…R−1 — ровно префикс слотов
+# в lot_ranges при любом R.
+kind: StatefulSet
 metadata:
   name: worker
   namespace: auction-lab
   labels:
     app.kubernetes.io/name: worker
 spec:
-  # replicas ставит runner.py на каждой фазе; значение сверяется ассертом в Ф0
-  # и пишется в env.json. В git лежит 0, чтобы стенд не начинал потреблять
-  # сообщения самопроизвольно после apply.
+  # replicas ставит run_arm.py на каждой точке; значение сверяется ассертом в
+  # Ф0 и пишется в env.json. В git лежит 0, чтобы стенд не начинал работать
+  # самопроизвольно после apply (И-16).
   replicas: 0
-  strategy:
-    type: Recreate
+  # Headless-сервис service.yaml; StatefulSet требует его имя.
+  serviceName: worker
+  # Parallel: поды стартуют и гасятся разом, а не по одному в порядке номеров.
+  # При OrderedReady под r ждёт готовности r−1, и при прогреве пула ≈ 133 с
+  # (§4.3) R=16 поднимались бы полчаса.
+  podManagementPolicy: Parallel
+  # OnDelete — аналог прежнего Recreate. RollingUpdate менял бы поды по одному
+  # и держал два арма в кластере одновременно. Смена арма — scale 0 → R в
+  # run_arm.py; поды, переживший apply без этого, бегут со старым ConfigMap,
+  # и check-worker-config ловит это сверкой ARM_* с arm.env.
+  updateStrategy:
+    type: OnDelete
   selector:
     matchLabels:
       app.kubernetes.io/name: worker
@@ -75,6 +88,12 @@ spec:
                 secretKeyRef:
                   name: auction-db-secret
                   key: auction_user_password
+            # Номер пода r для диапазона слота (решение 27). Из downward API, а
+            # не из hostname: hostname контейнера — не контракт StatefulSet.
+            - name: POD_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
 
           # livenessProbe снята намеренно: перезапуск пода — это ребаланс
           # группы, обнуление Sigma n / Sigma n^2 и переигранные офсеты, то

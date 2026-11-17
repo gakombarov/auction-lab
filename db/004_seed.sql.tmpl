@@ -42,12 +42,17 @@ SELECT
     TIMESTAMPTZ '2026-01-01 00:00:00+00'
 FROM generate_series(1, {{.K}}) AS i;
 
+-- Решение 27: непересекающийся диапазон на СЛОТ обработчика, не на под.
+-- worker_id = r·c + i + 1, где r — номер пода StatefulSet, i — слот, c — c_max.
+-- Слотов R_max·c_max, ширина ⌊K/(R_max·c_max)⌋ (16000/384 → 41); хвост
+-- K mod (R_max·c_max) лотов ни в один диапазон не входит. Арм с c < c_max
+-- использует префикс слотов каждого пода — пересечений нет и тогда.
 INSERT INTO lot_ranges (worker_id, min_lot_id, max_lot_id)
 SELECT
     w,
-    ((w - 1) * ({{.K}} / {{.RMax}}) + 1)::BIGINT,
-    (w * ({{.K}} / {{.RMax}}))::BIGINT
-FROM generate_series(1, {{.RMax}}) AS w;
+    ((w - 1) * ({{.K}} / ({{.RMax}} * {{.C}})) + 1)::BIGINT,
+    (w * ({{.K}} / ({{.RMax}} * {{.C}})))::BIGINT
+FROM generate_series(1, {{.RMax}} * {{.C}}) AS w;
 
 VACUUM ANALYZE lots;
 VACUUM ANALYZE bids;

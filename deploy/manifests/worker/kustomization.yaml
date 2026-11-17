@@ -4,7 +4,7 @@ kind: Kustomization
 namespace: auction-lab
 
 resources:
-  - deployment.yaml
+  - statefulset.yaml
   - service.yaml
 
 # Хеш-суффикс имени НЕ отключён намеренно: смена арма меняет имя ConfigMap,

@@ -3,6 +3,7 @@ package main
 import (
 	"fmt"
 	"log"
+	"math"
 	"net"
 	"net/url"
 	"os"
@@ -23,7 +24,29 @@ type Config struct {
 	CommitMode string
 	KeyMode    string
 
-	MNominal int
+	// Режим source=self (§4.6-A). Строковые поля — то, что уходит в лейблы
+	// arm_config_info и в дамп как есть; числовые — разобранные копии.
+	Source   string
+	K        string
+	ZipfS    string
+	T1Ms     string
+	T2Ms     string
+	T1Jitter string
+	Seed     string
+
+	MNominal    int
+	KNum        int32
+	ZipfSNum    float64 // 0 при ZipfS = "none"
+	T1MsNum     float64
+	T2MsNum     float64
+	T1JitterNum float64
+	SeedNum     int64
+	RMaxNum     int
+
+	// Номер пода StatefulSet (вопрос 6 §9). -1 в режиме kafka: там он не нужен,
+	// а нулевое значение было бы неотличимо от настоящего пода worker-0.
+	PodName    string
+	PodOrdinal int
 
 	DatabaseDSN         string
 	DatabaseDSNRedacted string
@@ -80,7 +103,16 @@ var serviceLinkKey = regexp.MustCompile(`^[A-Z0-9_]+_(SERVICE_HOST|SERVICE_PORT.
 var (
 	armIDPattern   = regexp.MustCompile(`^[a-z][a-z0-9_]{2,31}$`)
 	armModePattern = regexp.MustCompile(`^[a-z][a-z0-9_]{2,15}$`)
+	armSeedPattern = regexp.MustCompile(`^[0-9]{1,18}$`)
+
+	// "none" — только у арма с непересекающимися диапазонами: Zipf там не
+	// рисуется, и любое число в этом поле было бы выдуманным (И-23).
+	armZipfSPattern = regexp.MustCompile(`^(none|[0-9]+(\.[0-9]+)?)$`)
 )
+
+// Допуск сверки θ арма с t2/(t1+t2): рендер округляет миллисекунды, а
+// расхождение больше этого — уже другой арм, а не округление.
+const thetaRenderTol = 0.005
 
 type loader struct {
 	used    map[string]bool
@@ -226,14 +258,85 @@ func LoadConfig() *Config {
 	cfg.CommitMode = l.required("ARM_COMMIT_MODE", armModePattern)
 	cfg.KeyMode = l.required("ARM_KEY_MODE", armModePattern)
 
+	// Все ARM_* обязательны в обоих режимах: на стенде B те же t1, t2, s и
+	// семя нужны feeder'у, и арм описывается одним arm.env, а не двумя.
+	cfg.Source = l.required("ARM_SOURCE", armModePattern)
+	cfg.K = l.requiredNum("ARM_K", 1, 1e7)
+	cfg.ZipfS = l.required("ARM_ZIPF_S", armZipfSPattern)
+	// t1, t2 рендерятся из arms.yaml: T = t_total_ms, t2 = θ·T, t1 = (1−θ)·T
+	// (решение 35). Воркер их не выводит — только сверяет с θ ниже.
+	cfg.T1Ms = l.requiredNum("ARM_T1_MS", 0, 10000)
+	cfg.T2Ms = l.requiredNum("ARM_T2_MS", 0, 10000)
+	// Доля размаха джиттера t1: 0 — выключен, 0.1 даёт U[0,9·t1; 1,1·t1] (§0).
+	// Среднее t1 сохраняется при любом значении; больше 0,5 — уже не джиттер,
+	// а другая форма распределения работы до блокировки.
+	cfg.T1Jitter = l.requiredNum("ARM_T1_JITTER", 0, 0.5)
+	// Базовое семя ГСЧ write-set. Перемер на других семенах (урок 6) — смена
+	// этого числа, а не кода.
+	cfg.Seed = l.required("ARM_SEED", armSeedPattern)
+
 	if m, err := strconv.Atoi(cfg.M); err == nil {
 		cfg.MNominal = m
 	} else if cfg.M != "" {
 		l.errf("ARM_M=%q должен быть целым: он же эталон для RowsAffected", cfg.M)
 	}
-	if cfg.KeyMode != "" && cfg.KeyMode != "random" && cfg.KeyMode != "lot_id" {
-		l.errf("ARM_KEY_MODE=%q: допустимы random и lot_id (H7)", cfg.KeyMode)
+	cfg.RMaxNum, _ = strconv.Atoi(cfg.RMax)
+	if k, err := strconv.Atoi(cfg.K); err == nil {
+		cfg.KNum = int32(k)
+	} else if cfg.K != "" {
+		l.errf("ARM_K=%q должен быть целым", cfg.K)
 	}
+	cfg.T1MsNum, _ = strconv.ParseFloat(cfg.T1Ms, 64)
+	cfg.T2MsNum, _ = strconv.ParseFloat(cfg.T2Ms, 64)
+	cfg.T1JitterNum, _ = strconv.ParseFloat(cfg.T1Jitter, 64)
+	cfg.SeedNum, _ = strconv.ParseInt(cfg.Seed, 10, 64)
+	if cfg.ZipfS != "none" {
+		cfg.ZipfSNum, _ = strconv.ParseFloat(cfg.ZipfS, 64)
+	}
+
+	switch cfg.KeyMode {
+	case "", "random":
+	case "lot_id":
+		if cfg.Source != "kafka" {
+			l.errf("ARM_KEY_MODE=lot_id — ключ Kafka (H7), осмыслен только при ARM_SOURCE=kafka")
+		}
+	case "disjoint_range":
+		if cfg.Source != "self" {
+			l.errf("ARM_KEY_MODE=disjoint_range на стенде A привязан к слоту (решение 27) и требует ARM_SOURCE=self; " +
+				"на стенде B диапазоны по партициям задаёт feeder (решение 21)")
+		}
+	default:
+		l.errf("ARM_KEY_MODE=%q: допустимы random, lot_id (H7), disjoint_range (гейт)", cfg.KeyMode)
+	}
+	if cfg.Source != "" && cfg.Source != "kafka" && cfg.Source != "self" {
+		l.errf("ARM_SOURCE=%q: допустимы kafka (стенд B) и self (стенд A)", cfg.Source)
+	}
+	if (cfg.KeyMode == "disjoint_range") != (cfg.ZipfS == "none") {
+		l.errf("ARM_ZIPF_S=%q при ARM_KEY_MODE=%q: none ровно тогда, когда диапазоны непересекающиеся", cfg.ZipfS, cfg.KeyMode)
+	}
+	if cfg.ZipfS != "none" && cfg.ZipfS != "" && cfg.ZipfSNum <= 0 {
+		l.errf("ARM_ZIPF_S=%q должен быть > 0: pkg/zipf иначе не строит распределение", cfg.ZipfS)
+	}
+	if theta, err := strconv.ParseFloat(cfg.Theta, 64); err == nil && cfg.T1MsNum+cfg.T2MsNum > 0 {
+		if got := cfg.T2MsNum / (cfg.T1MsNum + cfg.T2MsNum); math.Abs(got-theta) > thetaRenderTol {
+			l.errf("ARM_T2_MS/(ARM_T1_MS+ARM_T2_MS) = %.4f ≠ ARM_THETA = %s: t1, t2 отрендерены не от этого арма", got, cfg.Theta)
+		}
+	}
+
+	// POD_NAME — не ARM_*: под assertAllRead не попадает, обязателен только
+	// для self. Читается всегда, чтобы в дампе было видно, на каком поде снят.
+	cfg.PodName = l.str("POD_NAME", "")
+	cfg.PodOrdinal = -1
+	if cfg.Source == "self" {
+		if r, err := parsePodOrdinal(cfg.PodName); err != nil {
+			l.errf("POD_NAME=%q: %v — диапазон слота r·c+i считать не от чего (решение 27)", cfg.PodName, err)
+		} else if r >= cfg.RMaxNum {
+			l.errf("POD_NAME=%q: номер %d ≥ ARM_R_MAX=%d — слотов этого пода нет в lot_ranges", cfg.PodName, r, cfg.RMaxNum)
+		} else {
+			cfg.PodOrdinal = r
+		}
+	}
+	l.derived("POD_ORDINAL", strconv.Itoa(cfg.PodOrdinal))
 
 	pgHost := l.str("PG_HOST", "pgbouncer")
 	pgPort := l.str("PG_PORT", "6432")
@@ -326,6 +429,33 @@ func validate(cfg *Config, l *loader) {
 	if len(cfg.KafkaBrokers) == 0 {
 		l.errf("KAFKA_BOOTSTRAP_SERVERS пуст")
 	}
+}
+
+// parsePodOrdinal достаёт r из имени пода StatefulSet: worker-3 → 3.
+//
+// TODO(Liskin): реализовать. Решение, а не разбор строки: под Deployment
+// называется worker-<hash-шаблона>-<5 символов>, и эти 5 символов бывают
+// целиком цифрами (алфавит суффикса — bcdfghjklmnpqrstvwxz2456789). Разбор
+// «всё после последнего дефиса» на таком имени вернёт число без ошибки —
+// какую защиту даёт проверка r < ARM_R_MAX выше, и почему на неё одну
+// полагаться нельзя? Что должно случиться с "worker-01": это под 1 или
+// чужое имя? Тесты — TestParsePodOrdinal в selfloop_test.go.
+func parsePodOrdinal(name string) (int, error) {
+	rest, ok := strings.CutPrefix(name, "worker-")
+	if !ok {
+		return 0, fmt.Errorf("неверный префикс: %s", name)
+	}
+	if len(rest) > 1 && rest[0] == '0' {
+		return 0, fmt.Errorf("ведущий ноль недопустим: %s", name)
+	}
+	val, err := strconv.Atoi(rest)
+	if err != nil {
+		return 0, err
+	}
+	if val < 0 {
+		return 0, fmt.Errorf("отрицательные значения недопустимы: %s", name)
+	}
+	return val, nil
 }
 
 func buildDSN(host, port, database, user, password, sslMode string) string {

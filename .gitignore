@@ -1,4 +1,3 @@
-# Среда разработки и временные файлы
 .idea/
 .vscode/
 *.swp
@@ -8,26 +7,21 @@
 logs.txt
 *.log
 
-# Документация (по запросу исключена из репозитория)
 Docs/
 
-# Сборка Go
 bin/
 dist/
 *.test
 *.out
 
-# Секреты и локальные переменные
 .env
 deploy/manifests/postgres/secret.yaml
 *.pem
 *.key
 
-# Сгенерированные оркестратором конфигурации армов
 deploy/manifests/worker/arm.env
 deploy/manifests/**/arm.env
 
-# Данные экспериментов
 experiments/raw/*
 !experiments/raw/.gitkeep
 *.parquet

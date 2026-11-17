@@ -39,6 +39,9 @@ type WorkerMetrics struct {
 	KeffSumN        prometheus.Counter
 	KeffSumNSq      prometheus.Counter
 	KeffDistinctKey prometheus.Gauge
+
+	TxnStartedTotal prometheus.Counter
+	SlotIdleSeconds prometheus.Counter
 }
 
 func NewWorkerMetrics() *WorkerMetrics {
@@ -48,7 +51,8 @@ func NewWorkerMetrics() *WorkerMetrics {
 				Name: "worker_arm_config_info",
 				Help: "Current experimental arm static configuration parameters",
 			},
-			[]string{"arm_id", "m", "k_eff", "theta", "c", "r_max", "commit_mode", "key_mode"},
+			[]string{"arm_id", "m", "k_eff", "theta", "c", "r_max", "commit_mode", "key_mode",
+				"source", "s", "t1_ms", "t2_ms", "t1_jitter"},
 		),
 		BuildInfo: promauto.NewGaugeVec(
 			prometheus.GaugeOpts{
@@ -158,11 +162,23 @@ func NewWorkerMetrics() *WorkerMetrics {
 			Name: "worker_arm_id_mismatch_total",
 			Help: "Total messages discarded due to arm_id mismatch with current worker environment (arm invalid if non-zero)",
 		}),
+
+		TxnStartedTotal: promauto.NewCounter(prometheus.CounterOpts{
+			Name: "worker_txn_started_total",
+			Help: "source=self: transactions handed to ExecuteTxn; started - committed - failed = in flight, bounded by c per pod",
+		}),
+		// Решение 36: счётчик вместо gauge slot_active. Простой между
+		// транзакциями длится доли миллисекунды и в скрейп раз в секунду не
+		// попадает; сумма попадает вся. Недобор N = rate(idle) / c на под.
+		SlotIdleSeconds: promauto.NewCounter(prometheus.CounterOpts{
+			Name: "worker_slot_idle_seconds_total",
+			Help: "source=self: wall time slots spent outside [BEGIN done, COMMIT done], summed over slots; failed txns count as idle",
+		}),
 	}
 
 	for _, reason := range []string{
 		"serialization_failure", "deadlock", "query_canceled",
-		"context_canceled", "row_count_mismatch", "other",
+		"context_canceled", "row_count_mismatch", "other", "sample_error",
 	} {
 		m.BidsFailedTotal.WithLabelValues(reason)
 	}

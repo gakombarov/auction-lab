@@ -9,12 +9,14 @@ WORKER_DEPLOY="${WORKER_DEPLOY:-worker}"
 
 echo "==> [kafka-reset-offsets] Подготовка топика '${TOPIC}' и группы '${CONSUMER_GROUP}' (ns: ${NAMESPACE})..."
 
-if kubectl get deployment "${WORKER_DEPLOY}" -n "${NAMESPACE}" >/dev/null 2>&1; then
-    CURRENT_REPLICAS=$(kubectl get deployment "${WORKER_DEPLOY}" -n "${NAMESPACE}" -o jsonpath='{.spec.replicas}')
+# Воркер — StatefulSet с updateStrategy OnDelete (§4.6-A): rollout status для
+# него не работает, ждём исчезновения подов напрямую.
+if kubectl get statefulset "${WORKER_DEPLOY}" -n "${NAMESPACE}" >/dev/null 2>&1; then
+    CURRENT_REPLICAS=$(kubectl get statefulset "${WORKER_DEPLOY}" -n "${NAMESPACE}" -o jsonpath='{.spec.replicas}')
     if [ "${CURRENT_REPLICAS}" -ne 0 ]; then
         echo "--> Масштабирование ${WORKER_DEPLOY} в 0 реплик..."
-        kubectl scale deployment "${WORKER_DEPLOY}" -n "${NAMESPACE}" --replicas=0
-        kubectl rollout status deployment/"${WORKER_DEPLOY}" -n "${NAMESPACE}" --timeout=30s
+        kubectl scale statefulset "${WORKER_DEPLOY}" -n "${NAMESPACE}" --replicas=0
+        kubectl wait --for=delete pod -l app.kubernetes.io/name=worker -n "${NAMESPACE}" --timeout=60s
     fi
 fi
 

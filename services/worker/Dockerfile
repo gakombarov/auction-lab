@@ -17,7 +17,6 @@ WORKDIR /app
 
 COPY go.work go.work.sum ./
 COPY pkg/ ./pkg/
-COPY services/gateway/go.mod  services/gateway/go.sum  ./services/gateway/
 COPY services/observer/go.mod services/observer/go.sum ./services/observer/
 COPY services/worker/go.mod   services/worker/go.sum   ./services/worker/
 
